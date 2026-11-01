@@ -1,0 +1,143 @@
+---
+# Run by test_kubernetes_fast_paths_need_no_cli_tools with a PATH that has no
+# kubectl and no helm (what the slim provisioner image looks like). The
+# kubernetes-backed fast paths must still run in-process and carry the marker.
+- name: kubernetes.core fast paths without kubectl or helm on PATH
+  hosts: local
+  gather_facts: false
+  vars:
+    kubeconfig: /kubeconfig/config
+    cm_name: aflp-no-cli-tools
+
+  tasks:
+    - name: Prove the CLI tools are really gone
+      shell: "command -v {{ item }}"
+      loop: [kubectl, helm]
+      register: r_cli
+      failed_when: false
+      changed_when: false
+
+    - name: Assert neither binary could be found
+      assert:
+        that:
+          - r_cli.results | map(attribute='rc') | select('==', 0) | list | length == 0
+        fail_msg: |
+          kubectl/helm are still on PATH, this run proves nothing: {{ r_cli.results | map(attribute='rc') | list }}
+
+    # --- k8s_info ---
+    - name: List pods in kube-system
+      kubernetes.core.k8s_info:
+        kind: Pod
+        namespace: kube-system
+        kubeconfig: "{{ kubeconfig }}"
+      register: r_info
+
+    - name: Assert k8s_info ran in-process and returned pods
+      assert:
+        that:
+          - r_info is not failed
+          - r_info['__produced_by_fast_plugin'] | default(false)
+          - r_info.resources | length > 0
+
+    - name: Look up a pod that does not exist
+      kubernetes.core.k8s_info:
+        kind: Pod
+        namespace: kube-system
+        name: definitely-not-a-real-pod-aflp
+        kubeconfig: "{{ kubeconfig }}"
+      register: r_missing
+
+    - name: Assert a missing named object is an empty list, not a failure
+      assert:
+        that:
+          - r_missing is not failed
+          - r_missing.resources == []
+
+    # --- k8s: create / patch / idempotent / delete ---
+    - name: Pre-test cleanup
+      kubernetes.core.k8s:
+        state: absent
+        kind: ConfigMap
+        name: "{{ cm_name }}"
+        namespace: test-ns
+        kubeconfig: "{{ kubeconfig }}"
+
+    - name: Create a ConfigMap
+      kubernetes.core.k8s:
+        state: present
+        kubeconfig: "{{ kubeconfig }}"
+        definition:
+          apiVersion: v1
+          kind: ConfigMap
+          metadata:
+            name: "{{ cm_name }}"
+            namespace: test-ns
+          data:
+            key: value
+      register: r_create
+
+    - name: Patch it
+      kubernetes.core.k8s:
+        state: present
+        kubeconfig: "{{ kubeconfig }}"
+        definition:
+          apiVersion: v1
+          kind: ConfigMap
+          metadata:
+            name: "{{ cm_name }}"
+            namespace: test-ns
+          data:
+            key: value
+            other: thing
+      register: r_patch
+
+    - name: Patch it again (idempotent)
+      kubernetes.core.k8s:
+        state: present
+        kubeconfig: "{{ kubeconfig }}"
+        definition:
+          apiVersion: v1
+          kind: ConfigMap
+          metadata:
+            name: "{{ cm_name }}"
+            namespace: test-ns
+          data:
+            key: value
+            other: thing
+      register: r_noop
+
+    - name: Delete it
+      kubernetes.core.k8s:
+        state: absent
+        kind: ConfigMap
+        name: "{{ cm_name }}"
+        namespace: test-ns
+        kubeconfig: "{{ kubeconfig }}"
+      register: r_delete
+
+    - name: Assert every k8s step ran in-process with the expected outcome
+      assert:
+        that:
+          - r_create is changed and r_create.method == 'create'
+          - r_create['__produced_by_fast_plugin'] | default(false)
+          - r_patch is changed and r_patch.method == 'update'
+          - r_patch.result.data.other == 'thing'
+          - r_noop is not changed
+          - r_noop['__produced_by_fast_plugin'] | default(false)
+          - r_delete is changed
+          - r_delete['__produced_by_fast_plugin'] | default(false)
+
+    # --- find_next_helm_release_number (kind-setup seeds versions 2 and 3) ---
+    - name: Next release number without kubectl
+      find_next_helm_release_number:
+        release_name: test-release
+        namespace: test-ns
+      register: r_next
+
+    - name: Assert it read the release Secrets in-process
+      assert:
+        that:
+          - r_next is not failed
+          - r_next['__produced_by_fast_plugin'] | default(false)
+          - r_next.current_version == 3
+          - r_next.next_version == 4

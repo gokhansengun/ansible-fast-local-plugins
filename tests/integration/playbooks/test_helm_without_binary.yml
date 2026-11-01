@@ -1,0 +1,60 @@
+---
+# Run by test_helm_overrides_delegate_without_helm_on_path with a PATH that has
+# no helm. The helm overrides cannot run in-process then; they must delegate to
+# the genuine collection (unmarked), whose module reports the missing binary,
+# rather than dying on their own exec. ignore_errors (not failed_when: false,
+# which rewrites `failed`) keeps the genuine failure visible to the assert.
+- name: helm overrides without helm on PATH delegate to genuine
+  hosts: local
+  gather_facts: false
+  vars:
+    kubeconfig: /kubeconfig/config
+
+  tasks:
+    - name: Prove helm is really gone
+      shell: command -v helm
+      register: r_which
+      failed_when: false
+      changed_when: false
+
+    - name: Assert helm could not be found
+      assert:
+        that:
+          - r_which.rc != 0
+        fail_msg: "helm is still on PATH, this run proves nothing"
+
+    - name: helm_info without helm
+      kubernetes.core.helm_info:
+        release_name: aflp-no-binary
+        release_namespace: test-ns
+        kubeconfig: "{{ kubeconfig }}"
+      register: r_info
+      ignore_errors: true
+
+    - name: helm_repository without helm
+      kubernetes.core.helm_repository:
+        name: aflp-no-binary
+        repo_url: https://example.invalid/charts
+      register: r_repo
+      ignore_errors: true
+
+    - name: helm_pull without helm
+      kubernetes.core.helm_pull:
+        chart_ref: aflp-no-binary/nothing
+        destination: /tmp
+      register: r_pull
+      ignore_errors: true
+
+    - name: Assert every override delegated (no marker) and genuine reported the missing binary
+      assert:
+        that:
+          - item['__produced_by_fast_plugin'] is not defined
+          - item.failed | default(false)
+          - "'helm' in (item.msg | default('') | lower)"
+        quiet: true
+      loop:
+        - "{{ r_info }}"
+        - "{{ r_repo }}"
+        - "{{ r_pull }}"
+      loop_control:
+        label: "{{ item.msg | default('') | truncate(80) }}"

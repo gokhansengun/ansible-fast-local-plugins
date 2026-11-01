@@ -148,9 +148,9 @@ suppresses strict mode rather than making every task fail.
 | `command` | `subprocess.run` (no shell); honors `chdir`/`environment` | non-local, `become`, async, check-mode |
 | `shell` | `subprocess.run` (no Ansible module overhead); honors `chdir`/`environment` | non-local, `become`, async, check-mode |
 | `hashivault_read` | `hvac.Client` in-process | non-local, non-token `authtype`, unsupported args |
-| `find_next_helm_release_number` | `kubectl get secrets` via subprocess | non-local |
+| `find_next_helm_release_number` | Helm release Secrets listed in-process via the `kubernetes` client | non-local |
 
-The `kubernetes.core` collection overrides (`k8s`, `k8s_info`, `helm_repository`, `helm_pull`, `helm_info`) ship as the separate `aflp.kubernetes_core` collection and follow the same pattern via `kubectl`/`helm`. A callback rewrites `kubernetes.core.*` onto them so roles are unchanged. On a non-local connection (or `become`, or an unsupported argument) they delegate to the genuine upstream `kubernetes.core` collection — a required dependency — so the task runs correctly via the real plugin (just not the fast path).
+The `kubernetes.core` collection overrides (`k8s`, `k8s_info`, `helm_repository`, `helm_pull`, `helm_info`) ship as the separate `aflp.kubernetes_core` collection and follow the same pattern: `k8s`/`k8s_info` talk to the API server in-process through the `kubernetes` Python client (no kubectl), the `helm_*` overrides run the `helm` CLI. A callback rewrites `kubernetes.core.*` onto them so roles are unchanged. On a non-local connection (or `become`, an unsupported argument, `apply`/`wait`/`template` for `k8s`, or `helm` missing from PATH) they delegate to the genuine upstream `kubernetes.core` collection — a required dependency — so the task runs correctly via the real plugin (just not the fast path).
 
 Equivalence to stock ansible-core is enforced by **output-parity tests**: for each deterministic plugin the integration suite runs the same task fast and again with `AFLP_DISABLE=1` (stock), then asserts the produced file (checksum + mode) and the shared result keys match.
 

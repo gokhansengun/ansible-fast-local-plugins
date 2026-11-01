@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import os
-import subprocess
 import sys
 import time
 
@@ -17,34 +16,55 @@ from _action_utils import _is_local, mark_fast_result, strict_guard  # noqa: E40
 
 display = Display()
 
-FAST_FIND_NEXT_HELM_RELEASE_NUMBER_VERSION = '1.0'
+FAST_FIND_NEXT_HELM_RELEASE_NUMBER_VERSION = '2.0'
+
+
+def _release_versions(release_name, namespace):
+    """The `version` label of every deployed Helm release Secret of release_name.
+
+    In-process via the kubernetes client (no kubectl): the same query as
+    `kubectl get secrets -l name=<release>,status=deployed`. The kubeconfig is
+    resolved the way kubectl does it, KUBECONFIG / ~/.kube/config, else the
+    in-cluster service account. Raises RuntimeError on any failure.
+    """
+    try:
+        from kubernetes import client, config
+        from kubernetes.config.config_exception import ConfigException
+    except ImportError as e:
+        raise RuntimeError('the kubernetes Python library is required: %s' % to_native(e))
+
+    configuration = client.Configuration()
+    try:
+        if os.environ.get('KUBECONFIG') or os.path.isfile(os.path.expanduser('~/.kube/config')):
+            config.load_kube_config(client_configuration=configuration)
+        else:
+            config.load_incluster_config(client_configuration=configuration)
+    except (ConfigException, OSError) as e:
+        raise RuntimeError('failed to load kubernetes configuration: %s' % to_native(e))
+
+    api = client.CoreV1Api(client.ApiClient(configuration=configuration))
+    try:
+        secrets = api.list_namespaced_secret(
+            namespace, label_selector='name=%s,status=deployed' % release_name)
+    except client.ApiException as e:
+        raise RuntimeError('%s %s' % (e.status, e.reason) if e.status else to_native(e))
+    except Exception as e:
+        raise RuntimeError(to_native(e))
+
+    return [(secret.metadata.labels or {}).get('version') for secret in secrets.items]
 
 
 def _get_current_version(release_name, namespace):
-    proc = subprocess.run(
-        [
-            'kubectl', 'get', 'secrets',
-            '-n', namespace,
-            '-l', 'name=%s,status=deployed' % release_name,
-            '-o', 'custom-columns=VERSION:metadata.labels.version',
-        ],
-        capture_output=True,
-        text=True,
-    )
-    if proc.returncode != 0:
-        raise RuntimeError(proc.stderr.strip())
-
-    lines = [line for line in proc.stdout.splitlines()[1:] if line.strip()]
-
-    if not lines:
-        return None
-
     versions = []
-    for line in lines:
+    for raw in _release_versions(release_name, namespace):
+        # a release Secret without a version label is as unexpected as a
+        # non-integer one (kubectl printed <none> there and we rejected it)
         try:
-            versions.append(int(line.strip()))
-        except ValueError:
-            raise RuntimeError('unexpected non-integer version label: %r' % line.strip())
+            versions.append(int(str(raw).strip()))
+        except (TypeError, ValueError):
+            raise RuntimeError('unexpected non-integer version label: %r' % (raw,))
+    if not versions:
+        return None
     return sorted(versions, reverse=True)[0]
 
 

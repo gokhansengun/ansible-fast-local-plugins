@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 
 from ansible.module_utils.common.text.converters import to_native
@@ -114,11 +115,19 @@ class ActionModule(ActionBase):
         )
 
         unsupported = set(args) - _SUPPORTED_ARGS
-        if not _is_local(conn) or self._play_context.become or unsupported:
-            extra_reasons = None
+        # the fast path needs helm on PATH; an image without it (the provisioner image
+        # ships no CLI tools) delegates every task to the genuine collection instead
+        binary_path = args.get('binary_path') or 'helm'
+        missing_binary = shutil.which(binary_path) is None
+        if not _is_local(conn) or self._play_context.become or unsupported or missing_binary:
+            extra_reasons = []
             if unsupported:
-                extra_reasons = ['unsupported arguments: %s' % ', '.join(sorted(unsupported))]
+                extra_reasons.append('unsupported arguments: %s' % ', '.join(sorted(unsupported)))
                 display.debug('fast_helm_pull: unsupported args %r, delegating' % sorted(unsupported))
+            if missing_binary:
+                extra_reasons.append('%s not on PATH' % binary_path)
+                display.debug('fast_helm_pull: %s not on PATH, delegating' % binary_path)
+            extra_reasons = extra_reasons or None
             _strict_guard(conn, self._play_context, extra_reasons=extra_reasons)
             # The genuine kubernetes.core.helm_pull is module-only (no action
             # plugin), so unlike the other overrides we delegate via the module

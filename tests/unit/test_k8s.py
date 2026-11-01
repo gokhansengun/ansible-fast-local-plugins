@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+import contextlib
 import importlib.util
 import json
 import os
 import sys
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 
@@ -48,10 +49,6 @@ def _action(args, **kwargs):
 # ------------------------------------------------------------------ helpers --
 
 
-def _proc(returncode=0, stdout='', stderr=''):
-    return MagicMock(returncode=returncode, stdout=stdout, stderr=stderr)
-
-
 def _obj(name='test-obj', kind='ConfigMap', namespace='default'):
     return {
         'apiVersion': 'v1',
@@ -60,9 +57,92 @@ def _obj(name='test-obj', kind='ConfigMap', namespace='default'):
     }
 
 
-# ------------------------------------------------------------------ #
-# _to_manifest_str                                                     #
-# ------------------------------------------------------------------ #
+class _FakeKube:
+    """Stand-in for the _kube_client functions the plugin calls.
+
+    ``existing`` is what get_or_none returns (a dict, None, or a name -> dict
+    map for multi-object runs); create/replace/patch return the object they
+    were given unless ``patched``/``replaced``/``created`` override it;
+    ``patch_outcomes`` and ``delete_outcomes`` script successive calls (a dict/
+    bool to return, or an exception to raise). Every call is recorded in
+    ``calls`` as (op, kwargs) so tests assert the shape of the API traffic.
+    """
+
+    def __init__(self, existing=None, created=None, patched=None, replaced=None,
+                 deleted=True, patch_outcomes=None, delete_outcomes=None):
+        self.existing = existing
+        self.created, self.patched, self.replaced, self.deleted = created, patched, replaced, deleted
+        self.patch_outcomes = list(patch_outcomes or [])
+        self.delete_outcomes = list(delete_outcomes or [])
+        self.client = object()
+        self.calls = []
+
+    def ops(self):
+        return [op for op, _ in self.calls if op != 'client_for']
+
+    def _outcome(self, scripted, default):
+        if scripted:
+            outcome = scripted.pop(0)
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
+        return default
+
+    def client_for(self, **kw):
+        self.calls.append(('client_for', kw))
+        return self.client
+
+    def get_or_none(self, client, kind, api_version, name, namespace=None):
+        assert client is self.client
+        self.calls.append(('get', dict(kind=kind, api_version=api_version, name=name,
+                                       namespace=namespace)))
+        if isinstance(self.existing, Exception):
+            raise self.existing
+        if isinstance(self.existing, dict) and 'kind' not in self.existing:
+            return self.existing.get(name)
+        return self.existing
+
+    def create(self, client, obj):
+        self.calls.append(('create', dict(obj=obj)))
+        if isinstance(self.created, Exception):
+            raise self.created
+        return self.created if self.created is not None else obj
+
+    def replace(self, client, obj):
+        self.calls.append(('replace', dict(obj=obj)))
+        return self.replaced if self.replaced is not None else obj
+
+    def patch(self, client, obj, merge_type):
+        self.calls.append(('patch', dict(obj=obj, merge_type=merge_type)))
+        return self._outcome(self.patch_outcomes,
+                             self.patched if self.patched is not None else obj)
+
+    def delete(self, client, kind, api_version, name=None, namespace=None,
+               label_selectors=None, field_selectors=None):
+        self.calls.append(('delete', dict(kind=kind, api_version=api_version, name=name,
+                                          namespace=namespace, label_selectors=label_selectors,
+                                          field_selectors=field_selectors)))
+        return self._outcome(self.delete_outcomes, self.deleted)
+
+    def ctx(self):
+        # patch.object per name: patch.multiple would read create=/spec= as its own flags
+        stack = contextlib.ExitStack()
+        for name in ('client_for', 'get_or_none', 'create', 'replace', 'patch', 'delete'):
+            stack.enter_context(patch.object(_mod._kube, name, getattr(self, name)))
+        return stack
+
+
+def _err(msg):
+    return _mod._kube.KubeError(msg)
+
+
+def test_plugin_does_not_shell_out():
+    # the fast path is in-process via the kubernetes client; the provisioner
+    # image carries no kubectl, so a subprocess here would be a regression
+    assert not hasattr(_mod, 'subprocess')
+    assert 'binary_path' not in _mod._SUPPORTED_ARGS
+
+
 class TestToManifestStr:
     def test_dict_input(self):
         d = {'apiVersion': 'v1', 'kind': 'ConfigMap'}
@@ -118,202 +198,6 @@ class TestToManifestStr:
             _mod._to_manifest_str(42)
 
 
-# ------------------------------------------------------------------ #
-# _kubectl_diff                                                        #
-# ------------------------------------------------------------------ #
-class TestKubectlDiff:
-    def _call(self, manifest_str='{}', src=None, **kwargs):
-        defaults = dict(kubeconfig=None, context=None, binary_path='kubectl')
-        defaults.update(kwargs)
-        return _mod._kubectl_diff(manifest_str=manifest_str, src=src, **defaults)
-
-    def test_exit_0_means_no_changes(self):
-        with patch('subprocess.run', return_value=_proc(0)):
-            assert self._call() is False
-
-    def test_exit_1_means_changes(self):
-        with patch('subprocess.run', return_value=_proc(1)):
-            assert self._call() is True
-
-    def test_exit_2_raises_runtime_error(self):
-        with patch('subprocess.run', return_value=_proc(2, stderr='forbidden')):
-            with pytest.raises(RuntimeError, match='kubectl diff error'):
-                self._call()
-
-    def test_subprocess_exception_raises(self):
-        with patch('subprocess.run', side_effect=FileNotFoundError('no kubectl')):
-            with pytest.raises(RuntimeError, match='failed to run kubectl diff'):
-                self._call()
-
-    def test_passes_kubeconfig(self):
-        with patch('subprocess.run', return_value=_proc(0)) as mock_run:
-            self._call(kubeconfig='/kube/config')
-        cmd = mock_run.call_args[0][0]
-        assert '--kubeconfig' in cmd
-        assert '/kube/config' in cmd
-
-    def test_uses_src_flag_when_src_given(self):
-        with patch('subprocess.run', return_value=_proc(0)) as mock_run:
-            self._call(src='/manifests/cm.yaml')
-        cmd = mock_run.call_args[0][0]
-        assert '-f' in cmd
-        assert '/manifests/cm.yaml' in cmd
-        # no stdin when src is set
-        assert mock_run.call_args[1].get('input') is None
-
-    def test_pipes_stdin_when_no_src(self):
-        manifest = json.dumps({'kind': 'ConfigMap'})
-        with patch('subprocess.run', return_value=_proc(0)) as mock_run:
-            self._call(manifest_str=manifest)
-        assert mock_run.call_args[1]['input'] == manifest
-
-
-# ------------------------------------------------------------------ #
-# _kubectl_apply                                                       #
-# ------------------------------------------------------------------ #
-class TestKubectlApply:
-    def _call(self, manifest_str='{}', src=None, **kwargs):
-        defaults = dict(server_side=False, field_manager=None, force_conflicts=False,
-                        kubeconfig=None, context=None, binary_path='kubectl')
-        defaults.update(kwargs)
-        return _mod._kubectl_apply(manifest_str=manifest_str, src=src, **defaults)
-
-    def test_returns_parsed_object(self):
-        obj = _obj()
-        with patch('subprocess.run', return_value=_proc(stdout=json.dumps(obj))):
-            result = self._call()
-        assert result['kind'] == 'ConfigMap'
-
-    def test_nonzero_exit_raises(self):
-        with patch('subprocess.run', return_value=_proc(1, stderr='no resource')):
-            with pytest.raises(RuntimeError, match='no resource'):
-                self._call()
-
-    def test_subprocess_exception_raises(self):
-        with patch('subprocess.run', side_effect=OSError('not found')):
-            with pytest.raises(RuntimeError, match='failed to run kubectl apply'):
-                self._call()
-
-    def test_invalid_json_returns_empty_dict(self):
-        with patch('subprocess.run', return_value=_proc(stdout='not-json')):
-            result = self._call()
-        assert result == {}
-
-    def test_server_side_flag(self):
-        with patch('subprocess.run', return_value=_proc(stdout='{}')) as mock_run:
-            self._call(server_side=True)
-        cmd = mock_run.call_args[0][0]
-        assert '--server-side' in cmd
-
-    def test_field_manager_flag(self):
-        with patch('subprocess.run', return_value=_proc(stdout='{}')) as mock_run:
-            self._call(server_side=True, field_manager='my-controller')
-        cmd = mock_run.call_args[0][0]
-        assert '--field-manager' in cmd
-        assert 'my-controller' in cmd
-
-    def test_force_conflicts_flag_for_server_side(self):
-        with patch('subprocess.run', return_value=_proc(stdout='{}')) as mock_run:
-            self._call(server_side=True, force_conflicts=True)
-        cmd = mock_run.call_args[0][0]
-        assert '--force-conflicts' in cmd
-
-    def test_never_passes_client_side_force(self):
-        """kubectl apply --force deletes and recreates the resource; the task's
-        force argument means replace in kubernetes.core, so it never lands here."""
-        with patch('subprocess.run', return_value=_proc(stdout='{}')) as mock_run:
-            self._call(server_side=False)
-        cmd = mock_run.call_args[0][0]
-        assert '--force' not in cmd
-
-    def test_uses_src_file(self):
-        obj = _obj()
-        with patch('subprocess.run', return_value=_proc(stdout=json.dumps(obj))) as mock_run:
-            self._call(src='/path/cm.yaml')
-        cmd = mock_run.call_args[0][0]
-        assert '/path/cm.yaml' in cmd
-
-
-# ------------------------------------------------------------------ #
-# _kubectl_get                                                         #
-# ------------------------------------------------------------------ #
-class TestKubectlGet:
-    def _call(self, **kwargs):
-        defaults = dict(kind='ConfigMap', api_version='v1', name='my-cm',
-                        namespace='ns', kubeconfig=None, context=None,
-                        binary_path='kubectl')
-        defaults.update(kwargs)
-        return _mod._kubectl_get(**defaults)
-
-    def test_returns_parsed_object(self):
-        with patch('subprocess.run', return_value=_proc(stdout=json.dumps(_obj()))):
-            assert self._call()['kind'] == 'ConfigMap'
-
-    def test_returns_none_when_absent(self):
-        # --ignore-not-found exits 0 with empty stdout
-        with patch('subprocess.run', return_value=_proc(stdout='\n')):
-            assert self._call() is None
-
-    def test_nonzero_exit_raises(self):
-        with patch('subprocess.run', return_value=_proc(1, stderr='forbidden')):
-            with pytest.raises(RuntimeError, match='forbidden'):
-                self._call()
-
-    def test_subprocess_exception_raises(self):
-        with patch('subprocess.run', side_effect=OSError('no kubectl')):
-            with pytest.raises(RuntimeError, match='failed to run kubectl get'):
-                self._call()
-
-    def test_uses_ignore_not_found_and_namespace(self):
-        with patch('subprocess.run', return_value=_proc(stdout='')) as mock_run:
-            self._call()
-        cmd = mock_run.call_args[0][0]
-        assert '--ignore-not-found' in cmd
-        assert '--namespace' in cmd and 'ns' in cmd
-
-    def test_non_core_resource_type(self):
-        with patch('subprocess.run', return_value=_proc(stdout='')) as mock_run:
-            self._call(kind='Deployment', api_version='apps/v1', name='web')
-        assert 'deployment.apps' in mock_run.call_args[0][0]
-
-
-# ------------------------------------------------------------------ #
-# _kubectl_create / _kubectl_replace                                   #
-# ------------------------------------------------------------------ #
-class TestKubectlCreateReplace:
-    def _call(self, fn, manifest_str='{}', **kwargs):
-        defaults = dict(kubeconfig=None, context=None, binary_path='kubectl')
-        defaults.update(kwargs)
-        return fn(manifest_str=manifest_str, **defaults)
-
-    def test_create_verb_and_stdin(self):
-        manifest = json.dumps(_obj())
-        with patch('subprocess.run', return_value=_proc(stdout=manifest)) as mock_run:
-            result = self._call(_mod._kubectl_create, manifest)
-        cmd = mock_run.call_args[0][0]
-        assert cmd[:2] == ['kubectl', 'create']
-        assert mock_run.call_args[1]['input'] == manifest
-        assert result['kind'] == 'ConfigMap'
-
-    def test_replace_verb(self):
-        with patch('subprocess.run', return_value=_proc(stdout='{}')) as mock_run:
-            self._call(_mod._kubectl_replace)
-        assert mock_run.call_args[0][0][:2] == ['kubectl', 'replace']
-
-    def test_nonzero_exit_raises(self):
-        with patch('subprocess.run', return_value=_proc(1, stderr='already exists')):
-            with pytest.raises(RuntimeError, match='already exists'):
-                self._call(_mod._kubectl_create)
-
-    def test_subprocess_exception_raises(self):
-        with patch('subprocess.run', side_effect=OSError('no kubectl')):
-            with pytest.raises(RuntimeError, match='failed to run kubectl create'):
-                self._call(_mod._kubectl_create)
-
-
-# ------------------------------------------------------------------ #
-# _merge_types / _objects_match / _resolve_objects                     #
-# ------------------------------------------------------------------ #
 class TestMergeTypes:
     def test_default_order_matches_genuine(self):
         assert _mod._merge_types(None) == ['strategic-merge', 'merge']
@@ -380,178 +264,42 @@ class TestResolveObjects:
 
 
 # ------------------------------------------------------------------ #
-# _kubectl_delete                                                      #
-# ------------------------------------------------------------------ #
-class TestKubectlDelete:
-    def _call(self, **kwargs):
-        defaults = dict(kind='ConfigMap', api_version='v1', name='my-cm',
-                        namespace=None, label_selectors=[], field_selectors=[],
-                        kubeconfig=None, context=None, binary_path='kubectl')
-        defaults.update(kwargs)
-        return _mod._kubectl_delete(**defaults)
-
-    def test_returns_true_when_resource_deleted(self):
-        with patch('subprocess.run', return_value=_proc(stdout='configmap/my-cm\n')):
-            assert self._call() is True
-
-    def test_returns_false_when_nothing_deleted(self):
-        with patch('subprocess.run', return_value=_proc(stdout='')):
-            assert self._call() is False
-
-    def test_nonzero_exit_raises(self):
-        with patch('subprocess.run', return_value=_proc(1, stderr='server error')):
-            with pytest.raises(RuntimeError, match='server error'):
-                self._call()
-
-    def test_subprocess_exception_raises(self):
-        with patch('subprocess.run', side_effect=OSError('no kubectl')):
-            with pytest.raises(RuntimeError, match='failed to run kubectl delete'):
-                self._call()
-
-    def test_passes_namespace(self):
-        with patch('subprocess.run', return_value=_proc(stdout='')) as mock_run:
-            self._call(namespace='test-ns')
-        cmd = mock_run.call_args[0][0]
-        assert '--namespace' in cmd
-        assert 'test-ns' in cmd
-
-    def test_passes_label_selector(self):
-        with patch('subprocess.run', return_value=_proc(stdout='')) as mock_run:
-            self._call(name=None, label_selectors=['app=web'])
-        cmd = mock_run.call_args[0][0]
-        assert '--selector' in cmd
-        assert 'app=web' in cmd
-
-    def test_ignore_not_found_flag(self):
-        with patch('subprocess.run', return_value=_proc(stdout='')) as mock_run:
-            self._call()
-        cmd = mock_run.call_args[0][0]
-        assert '--ignore-not-found' in cmd
-
-    def test_output_name_flag(self):
-        with patch('subprocess.run', return_value=_proc(stdout='')) as mock_run:
-            self._call()
-        cmd = mock_run.call_args[0][0]
-        assert '--output=name' in cmd
-
-    def test_non_core_resource_type(self):
-        with patch('subprocess.run', return_value=_proc(stdout='')) as mock_run:
-            self._call(kind='Deployment', api_version='apps/v1', name='my-deploy')
-        cmd = mock_run.call_args[0][0]
-        assert 'deployment.apps' in cmd
-
-
-# ------------------------------------------------------------------ #
-# _kubectl_patch                                                       #
-# ------------------------------------------------------------------ #
-class TestKubectlPatch:
-    def _call(self, **kwargs):
-        defaults = dict(kind='ConfigMap', api_version='v1', name='my-cm',
-                        namespace=None, patch_data={'metadata': {'labels': {'env': 'test'}}},
-                        merge_type=None, kubeconfig=None, context=None, binary_path='kubectl')
-        defaults.update(kwargs)
-        return _mod._kubectl_patch(**defaults)
-
-    def test_returns_parsed_object(self):
-        obj = _obj()
-        with patch('subprocess.run', return_value=_proc(stdout=json.dumps(obj))):
-            result = self._call()
-        assert result['kind'] == 'ConfigMap'
-
-    def test_nonzero_exit_raises(self):
-        with patch('subprocess.run', return_value=_proc(1, stderr='not found')):
-            with pytest.raises(RuntimeError, match='not found'):
-                self._call()
-
-    def test_subprocess_exception_raises(self):
-        with patch('subprocess.run', side_effect=OSError('no kubectl')):
-            with pytest.raises(RuntimeError, match='failed to run kubectl patch'):
-                self._call()
-
-    def test_invalid_json_output_raises(self):
-        with patch('subprocess.run', return_value=_proc(stdout='bad-json')):
-            with pytest.raises(RuntimeError, match='failed to parse kubectl patch output'):
-                self._call()
-
-    def test_default_type_is_strategic(self):
-        with patch('subprocess.run', return_value=_proc(stdout='{}')) as mock_run:
-            self._call()
-        cmd = mock_run.call_args[0][0]
-        assert '--type' in cmd
-        idx = cmd.index('--type')
-        assert cmd[idx + 1] == 'strategic'
-
-    def test_strategic_merge_alias(self):
-        with patch('subprocess.run', return_value=_proc(stdout='{}')) as mock_run:
-            self._call(merge_type='strategic-merge')
-        cmd = mock_run.call_args[0][0]
-        idx = cmd.index('--type')
-        assert cmd[idx + 1] == 'strategic'
-
-    def test_merge_type(self):
-        with patch('subprocess.run', return_value=_proc(stdout='{}')) as mock_run:
-            self._call(merge_type='merge')
-        cmd = mock_run.call_args[0][0]
-        idx = cmd.index('--type')
-        assert cmd[idx + 1] == 'merge'
-
-    def test_json_patch_type(self):
-        with patch('subprocess.run', return_value=_proc(stdout='{}')) as mock_run:
-            self._call(merge_type='json')
-        cmd = mock_run.call_args[0][0]
-        idx = cmd.index('--type')
-        assert cmd[idx + 1] == 'json'
-
-    def test_passes_namespace(self):
-        with patch('subprocess.run', return_value=_proc(stdout='{}')) as mock_run:
-            self._call(namespace='staging')
-        cmd = mock_run.call_args[0][0]
-        assert '--namespace' in cmd
-        assert 'staging' in cmd
-
-
-# ------------------------------------------------------------------ #
 # ActionModule – state: present                                        #
 # ------------------------------------------------------------------ #
 class TestK8sFastPathPresent:
-    """state=present without apply=true is create-or-patch, never `kubectl apply`.
+    """state=present without apply=true is create-or-patch, never apply.
 
     kubernetes.core defaults apply to false, i.e. an existing resource is
-    PATCHed with exactly the fields the manifest carries.  `kubectl apply`
-    instead three-way-merges against last-applied-configuration and *deletes*
-    every field the manifest omits.
+    PATCHed with exactly the fields the manifest carries. apply three-way
+    merges against last-applied-configuration and *deletes* every field the
+    manifest omits; that path delegates to genuine.
     """
 
-    def _absent(self):
-        return _proc(stdout='')            # kubectl get --ignore-not-found
-
-    def _live(self, obj=None):
-        return _proc(stdout=json.dumps(obj or _obj()))
-
     def test_creates_resource_when_absent(self):
+        kube = _FakeKube(existing=None)
         action = _action({'kind': 'ConfigMap', 'name': 'cm', 'namespace': 'default',
                           'definition': _obj()})
-        with patch('subprocess.run', side_effect=[self._absent(), self._live()]) as mock_run:
+        with kube.ctx():
             result = action.run(task_vars={})
         assert not result.get('failed'), result
         assert result['changed'] is True
         assert result['method'] == 'create'
-        assert mock_run.call_args_list[1][0][0][:2] == ['kubectl', 'create']
+        assert kube.ops() == ['get', 'create']
+        assert kube.calls[-1][1]['obj'] == _obj()
 
     def test_patches_resource_when_it_exists(self):
-        live = _obj()
         patched = _obj()
         patched['data'] = {'key': 'value'}
+        kube = _FakeKube(existing=_obj(), patched=patched)
         action = _action({'definition': patched})
-        with patch('subprocess.run',
-                   side_effect=[self._live(live), self._live(patched)]) as mock_run:
+        with kube.ctx():
             result = action.run(task_vars={})
         assert not result.get('failed'), result
         assert result['changed'] is True
         assert result['method'] == 'update'
-        assert mock_run.call_args_list[1][0][0][:2] == ['kubectl', 'patch']
+        assert kube.ops() == ['get', 'patch']
 
-    def test_never_calls_kubectl_apply_without_apply_true(self):
+    def test_partial_definition_is_patched_not_applied(self):
         """The regression: a partial definition applied over a resource that was
         created with `kubectl apply` used to null out every omitted field."""
         partial = {'apiVersion': 'apps/v1', 'kind': 'Deployment',
@@ -560,24 +308,22 @@ class TestK8sFastPathPresent:
         live = {'apiVersion': 'apps/v1', 'kind': 'Deployment',
                 'metadata': {'name': 'cattle-cluster-agent', 'namespace': 'cattle-system'},
                 'spec': {'selector': {'matchLabels': {'app': 'cattle'}}}}
+        kube = _FakeKube(existing=live, patched=live)
         action = _action({'state': 'present', 'definition': partial})
-        with patch('subprocess.run',
-                   side_effect=[self._live(live), self._live(live)]) as mock_run:
+        with kube.ctx():
             result = action.run(task_vars={})
         assert not result.get('failed'), result
-        verbs = [call[0][0][1] for call in mock_run.call_args_list]
-        assert verbs == ['get', 'patch']
-        assert 'apply' not in verbs
+        assert kube.ops() == ['get', 'patch']
         # the patch body carries only what the manifest asked for
-        patch_cmd = mock_run.call_args_list[1][0][0]
-        body = json.loads(patch_cmd[patch_cmd.index('--patch') + 1])
+        body = kube.calls[-1][1]['obj']
         assert body['spec'] == {'template': {'spec': {'hostAliases': [{'ip': '1.2.3.4'}]}}}
+        assert kube.calls[-1][1]['merge_type'] == 'strategic-merge'
 
     def test_noop_when_patch_changes_nothing(self):
-        live = _obj()
+        kube = _FakeKube(existing=_obj(), patched=_obj())
         action = _action({'kind': 'ConfigMap', 'name': 'cm', 'namespace': 'default',
                           'definition': _obj()})
-        with patch('subprocess.run', side_effect=[self._live(live), self._live(live)]):
+        with kube.ctx():
             result = action.run(task_vars={})
         assert not result.get('failed'), result
         assert result['changed'] is False
@@ -586,74 +332,87 @@ class TestK8sFastPathPresent:
         live, after = _obj(), _obj()
         live['metadata']['resourceVersion'] = '11'
         after['metadata']['resourceVersion'] = '12'
+        kube = _FakeKube(existing=live, patched=after)
         action = _action({'definition': _obj()})
-        with patch('subprocess.run', side_effect=[self._live(live), self._live(after)]):
+        with kube.ctx():
             result = action.run(task_vars={})
         assert result['changed'] is False
 
     def test_falls_back_to_next_merge_type(self):
-        """strategic-merge is rejected for CRDs; genuine retries with merge."""
-        live = _obj()
+        """strategic-merge is rejected for CRDs (HTTP 415); genuine retries with merge."""
+        kube = _FakeKube(existing=_obj(), patch_outcomes=[
+            _mod._kube.KubePatchUnsupported('unable to find api field in struct'), _obj()])
         action = _action({'definition': _obj()})
-        side = [self._live(live),
-                _proc(1, stderr='unable to find api field in struct'),
-                self._live(live)]
-        with patch('subprocess.run', side_effect=side) as mock_run:
+        with kube.ctx():
             result = action.run(task_vars={})
         assert not result.get('failed'), result
-        types = [c[0][0][c[0][0].index('--type') + 1]
-                 for c in mock_run.call_args_list[1:]]
-        assert types == ['strategic', 'merge']
+        assert [kw['merge_type'] for op, kw in kube.calls if op == 'patch'] == [
+            'strategic-merge', 'merge']
 
     def test_force_replaces_instead_of_patching(self):
-        live = _obj()
+        kube = _FakeKube(existing=_obj())
         action = _action({'definition': _obj(), 'force': True})
-        with patch('subprocess.run',
-                   side_effect=[self._live(live), self._live(live)]) as mock_run:
+        with kube.ctx():
             result = action.run(task_vars={})
         assert not result.get('failed'), result
         assert result['method'] == 'replace'
-        assert mock_run.call_args_list[1][0][0][:2] == ['kubectl', 'replace']
+        assert kube.ops() == ['get', 'replace']
 
     def test_fast_path_sets_marker(self):
+        kube = _FakeKube(existing=None)
         action = _action({'kind': 'ConfigMap', 'name': 'cm', 'namespace': 'default',
                           'definition': _obj()})
-        with patch('subprocess.run', side_effect=[self._absent(), self._live()]):
+        with kube.ctx():
             result = action.run(task_vars={})
         assert result[FAST_PLUGIN_MARKER] is True
 
     def test_noop_result_is_marked(self):
-        live = _obj()
+        kube = _FakeKube(existing=_obj(), patched=_obj())
         action = _action({'kind': 'ConfigMap', 'name': 'cm', 'namespace': 'default',
                           'definition': _obj()})
-        with patch('subprocess.run', side_effect=[self._live(live), self._live(live)]):
+        with kube.ctx():
             result = action.run(task_vars={})
         assert result['changed'] is False
         assert result[FAST_PLUGIN_MARKER] is True
 
     def test_fast_path_failure_is_unmarked(self):
+        kube = _FakeKube()
         action = _action({'namespace': 'default'})  # no definition/src/kind -> failure
-        result = action.run(task_vars={})
+        with kube.ctx():
+            result = action.run(task_vars={})
         assert result['failed'] is True
         assert FAST_PLUGIN_MARKER not in result
 
     def test_get_failure_returns_failed(self):
+        kube = _FakeKube(existing=_err('forbidden'))
         action = _action({'definition': _obj()})
-        with patch('subprocess.run', return_value=_proc(1, stderr='forbidden')):
+        with kube.ctx():
             result = action.run(task_vars={})
         assert result['failed'] is True
         assert 'forbidden' in result['msg']
 
+    def test_client_config_failure_returns_failed(self):
+        action = _action({'definition': _obj()})
+        with patch.object(_mod._kube, 'client_for',
+                          side_effect=_err('failed to load kubernetes configuration: x')):
+            result = action.run(task_vars={})
+        assert result['failed'] is True
+        assert 'configuration' in result['msg']
+
     def test_missing_definition_src_and_kind_returns_failed(self):
+        kube = _FakeKube()
         action = _action({'namespace': 'default'})
-        result = action.run(task_vars={})
+        with kube.ctx():
+            result = action.run(task_vars={})
         assert result['failed'] is True
         assert 'definition' in result['msg'] or 'kind' in result['msg']
 
     def test_invalid_definition_string_returns_failed(self):
         # A plain scalar is valid YAML but not a k8s manifest — must fail.
+        kube = _FakeKube()
         action = _action({'definition': 'just plain text'})
-        result = action.run(task_vars={})
+        with kube.ctx():
+            result = action.run(task_vars={})
         assert result['failed'] is True
 
     def test_definition_as_yaml_multidoc_string_from_template_lookup(self):
@@ -663,16 +422,14 @@ class TestK8sFastPathPresent:
         multiple k8s objects in a single stream.  All 3 must be reconciled,
         not just the first document.
         """
+        kube = _FakeKube(existing=None)
         action = _action({'state': 'present',
                           'definition': _load_template('rbac_multidoc.yml')})
-        # get(absent) + create, three times over
-        side = [self._absent(), _proc(stdout='{}')] * 3
-        with patch('subprocess.run', side_effect=side) as mock_run:
+        with kube.ctx():
             result = action.run(task_vars={})
         assert not result.get('failed'), result
         assert result['changed'] is True
-        created = [json.loads(c[1]['input'])['kind']
-                   for c in mock_run.call_args_list if c[0][0][1] == 'create']
+        created = [kw['obj']['kind'] for op, kw in kube.calls if op == 'create']
         assert created == ['ServiceAccount', 'ClusterRole', 'ClusterRoleBinding']
         # several objects -> genuine's aggregated results shape
         assert len(result['result']['results']) == 3
@@ -690,19 +447,18 @@ class TestK8sFastPathPresent:
             '  resources: ["secrets"]\n'
             '  verbs: ["get", "list"]\n'
         )
+        kube = _FakeKube(existing=None)
         action = _action({'state': 'present', 'definition': yaml_str})
-        created = {'apiVersion': 'rbac.authorization.k8s.io/v1', 'kind': 'ClusterRole',
-                   'metadata': {'name': 'registry-creds-reader'}}
-        with patch('subprocess.run',
-                   side_effect=[self._absent(), _proc(stdout=json.dumps(created))]):
+        with kube.ctx():
             result = action.run(task_vars={})
         assert not result.get('failed'), result
         assert result['changed'] is True
+        assert kube.calls[-1][1]['obj']['kind'] == 'ClusterRole'
 
     def test_create_failure_returns_failed(self):
+        kube = _FakeKube(existing=None, created=_err('server error'))
         action = _action({'definition': _obj()})
-        with patch('subprocess.run',
-                   side_effect=[self._absent(), _proc(1, stderr='server error')]):
+        with kube.ctx():
             result = action.run(task_vars={})
         assert result['failed'] is True
         assert 'server error' in result['msg']
@@ -711,90 +467,79 @@ class TestK8sFastPathPresent:
         src = tmp_path / 'cm.yaml'
         src.write_text('apiVersion: v1\nkind: ConfigMap\nmetadata:\n'
                        '  name: from-src\n  namespace: ns\n')
+        kube = _FakeKube(existing=None)
         action = _action({'src': str(src)})
-        with patch('subprocess.run', side_effect=[self._absent(), _proc(stdout='{}')]) as mock_run:
+        with kube.ctx():
             result = action.run(task_vars={})
         assert not result.get('failed'), result
         assert result['changed'] is True
-        assert json.loads(mock_run.call_args_list[1][1]['input'])['metadata']['name'] == 'from-src'
+        assert kube.calls[-1][1]['obj']['metadata']['name'] == 'from-src'
 
     def test_unreadable_src_returns_failed(self):
+        kube = _FakeKube()
         action = _action({'src': '/manifests/does-not-exist.yaml'})
-        result = action.run(task_vars={})
+        with kube.ctx():
+            result = action.run(task_vars={})
         assert result['failed'] is True
         assert 'failed to read src' in result['msg']
 
     def test_minimal_manifest_built_from_kind_name(self):
+        kube = _FakeKube(existing=None)
         action = _action({'kind': 'ConfigMap', 'name': 'minimal', 'namespace': 'ns',
                           'api_version': 'v1'})
-        with patch('subprocess.run', side_effect=[self._absent(), _proc(stdout='{}')]) as mock_run:
+        with kube.ctx():
             action.run(task_vars={})
-        manifest = json.loads(mock_run.call_args_list[1][1]['input'])
+        manifest = kube.calls[-1][1]['obj']
         assert manifest['kind'] == 'ConfigMap'
         assert manifest['metadata']['name'] == 'minimal'
+        assert kube.calls[1] == ('get', dict(kind='ConfigMap', api_version='v1',
+                                             name='minimal', namespace='ns'))
 
 
 # ------------------------------------------------------------------ #
-# ActionModule – apply: true                                           #
+# ActionModule – apply / server_side_apply delegate                    #
 # ------------------------------------------------------------------ #
-class TestK8sFastPathApply:
-    def _apply_result(self, obj=None):
-        return _proc(stdout=json.dumps(obj or _obj()))
+class TestK8sApplyDelegates:
+    """apply=true is genuine's own three-way merge (client side) or server-side
+    apply, not a kubectl verb any more; both delegate rather than being
+    re-implemented in-process."""
 
-    def test_apply_true_uses_kubectl_apply(self):
+    def test_apply_true_delegates(self):
         action = _action({'definition': _obj(), 'apply': True})
-        with patch('subprocess.run', side_effect=[_proc(1), self._apply_result()]) as mock_run:
+        with mock_collection_run(FQCN, {'changed': True, 'result': {}}) as mock:
             result = action.run(task_vars={})
-        assert not result.get('failed'), result
-        assert result['changed'] is True
-        assert [c[0][0][1] for c in mock_run.call_args_list] == ['diff', 'apply']
+        mock.assert_called_once()
+        assert FAST_PLUGIN_MARKER not in result
 
-    def test_noop_when_diff_shows_no_changes(self):
-        action = _action({'definition': _obj(), 'apply': True})
-        with patch('subprocess.run', return_value=_proc(0)):
-            result = action.run(task_vars={})
-        assert not result.get('failed'), result
-        assert result['changed'] is False
-
-    def test_applies_when_diff_fails(self):
-        """A diff error (rc=2, permission denied etc.) should not abort — assume changes."""
-        action = _action({'definition': _obj(), 'apply': True})
-        with patch('subprocess.run', side_effect=[_proc(2, stderr='forbidden'),
-                                                   self._apply_result()]):
-            result = action.run(task_vars={})
-        assert result['changed'] is True
-
-    def test_apply_failure_returns_failed(self):
-        action = _action({'definition': _obj(), 'apply': True})
-        with patch('subprocess.run', side_effect=[_proc(1),
-                                                   _proc(1, stderr='server error')]):
-            result = action.run(task_vars={})
-        assert result['failed'] is True
-        assert 'server error' in result['msg']
-
-    def test_uses_src_file(self):
-        action = _action({'src': '/manifests/cm.yaml', 'apply': True})
-        with patch('subprocess.run', side_effect=[_proc(1), self._apply_result()]) as mock_run:
-            result = action.run(task_vars={})
-        assert result['changed'] is True
-        # both diff and apply calls should use the src path (no local read needed)
-        for call in mock_run.call_args_list:
-            assert '/manifests/cm.yaml' in call[0][0]
-
-    def test_server_side_apply_flags_forwarded(self):
+    def test_server_side_apply_delegates(self):
         action = _action({'definition': _obj(), 'apply': True,
                           'server_side_apply': {'field_manager': 'my-ctrl',
                                                 'force_conflicts': True}})
-        with patch('subprocess.run', side_effect=[_proc(1), self._apply_result()]) as mock_run:
+        with mock_collection_run(FQCN, {'changed': True, 'result': {}}) as mock:
             action.run(task_vars={})
-        apply_cmd = mock_run.call_args_list[1][0][0]
-        assert '--server-side' in apply_cmd
-        assert '--field-manager' in apply_cmd
-        assert '--force-conflicts' in apply_cmd
+        mock.assert_called_once()
+
+    def test_apply_without_genuine_fails(self, monkeypatch):
+        mod = _load_plugin('k8s', plugin_dir=PLUGIN_DIR)
+        monkeypatch.setattr(mod, '_load_standard_action', lambda: None)
+        action = _action({'definition': _obj(), 'apply': True})
+        result = action.run(task_vars={})
+        assert result['failed'] is True
+        assert 'apply' in result['msg']
+
+    def test_apply_false_stays_on_the_fast_path(self):
+        """apply=false is the kubernetes.core default (create-or-patch); the fast
+        path implements it, so there is nothing to delegate."""
+        kube = _FakeKube(existing=None)
+        action = _action({'definition': _obj(), 'apply': False})
+        with kube.ctx():
+            result = action.run(task_vars={})
+        assert not result.get('failed'), result
+        assert result[FAST_PLUGIN_MARKER] is True
 
 
 # ------------------------------------------------------------------ #
-# ActionModule – state: latest                                         #
+# ActionModule – unsupported arguments                                  #
 # ------------------------------------------------------------------ #
 class TestK8sUnsupportedArgs:
     def test_unsupported_arg_delegates(self):
@@ -806,6 +551,15 @@ class TestK8sUnsupportedArgs:
             action.run(task_vars={})
         mock.assert_called_once()
 
+    def test_binary_path_delegates(self):
+        # genuine k8s has no binary_path (it is a helm_* argument); the fast path
+        # no longer accepts what genuine rejects
+        action = _action({'state': 'absent', 'kind': 'ConfigMap', 'name': 'c',
+                          'binary_path': '/usr/local/bin/kubectl'})
+        with mock_collection_run(FQCN, {'changed': False, 'result': {}}) as mock:
+            action.run(task_vars={})
+        mock.assert_called_once()
+
     def test_validate_certs_true_delegates(self):
         action = _action({'state': 'absent', 'kind': 'ConfigMap', 'name': 'c',
                           'validate_certs': True})
@@ -813,31 +567,43 @@ class TestK8sUnsupportedArgs:
             action.run(task_vars={})
         mock.assert_called_once()
 
-    def test_validate_certs_false_stays_fast_with_flag(self):
+    def test_kubeconfig_dict_delegates(self):
         action = _action({'state': 'absent', 'kind': 'ConfigMap', 'name': 'c',
-                          'namespace': 'ns', 'validate_certs': False})
-        with patch('subprocess.run', return_value=_proc(stdout='configmap/c\n')) as mock_run:
+                          'kubeconfig': {'apiVersion': 'v1'}})
+        with mock_collection_run(FQCN, {'changed': False, 'result': {}}) as mock:
+            action.run(task_vars={})
+        mock.assert_called_once()
+
+    def test_validate_certs_false_stays_fast_and_disables_verification(self):
+        kube = _FakeKube(deleted=True)
+        action = _action({'state': 'absent', 'kind': 'ConfigMap', 'name': 'c',
+                          'namespace': 'ns', 'validate_certs': False,
+                          'kubeconfig': '/k/config', 'context': 'ctx'})
+        with kube.ctx():
             result = action.run(task_vars={})
         assert not result.get('failed'), result
         assert result[FAST_PLUGIN_MARKER] is True
-        cmd = mock_run.call_args[0][0]
-        assert '--insecure-skip-tls-verify' in cmd
+        assert kube.calls[0] == ('client_for', dict(kubeconfig='/k/config', context='ctx',
+                                                    insecure=True))
 
 
+# ------------------------------------------------------------------ #
+# ActionModule – state: latest                                         #
+# ------------------------------------------------------------------ #
 class TestK8sFastPathLatest:
     def test_noop_when_patch_changes_nothing(self):
         """state=latest is idempotent like state=present."""
-        live = _proc(stdout=json.dumps(_obj()))
+        kube = _FakeKube(existing=_obj(), patched=_obj())
         action = _action({'state': 'latest', 'definition': _obj()})
-        with patch('subprocess.run', side_effect=[live, live]):
+        with kube.ctx():
             result = action.run(task_vars={})
         assert not result.get('failed'), result
         assert result['changed'] is False
 
     def test_creates_when_absent(self):
+        kube = _FakeKube(existing=None)
         action = _action({'state': 'latest', 'definition': _obj()})
-        with patch('subprocess.run', side_effect=[_proc(stdout=''),
-                                                   _proc(stdout=json.dumps(_obj()))]):
+        with kube.ctx():
             result = action.run(task_vars={})
         assert result['changed'] is True
 
@@ -847,99 +613,112 @@ class TestK8sFastPathLatest:
 # ------------------------------------------------------------------ #
 class TestK8sFastPathAbsent:
     def test_deletes_resource_returns_changed_true(self):
+        kube = _FakeKube(deleted=True)
         action = _action({'state': 'absent', 'kind': 'ConfigMap',
                           'name': 'my-cm', 'namespace': 'default'})
-        with patch('subprocess.run', return_value=_proc(stdout='configmap/my-cm\n')):
+        with kube.ctx():
             result = action.run(task_vars={})
         assert not result.get('failed'), result
         assert result['changed'] is True
+        assert kube.calls[1] == ('delete', dict(kind='ConfigMap', api_version='v1', name='my-cm',
+                                                namespace='default', label_selectors=[],
+                                                field_selectors=[]))
 
     def test_api_alias_selects_api_version(self):
         """`api`/`version` are genuine-argspec aliases for api_version; without
         normalization the delete silently targeted api_version=v1."""
+        kube = _FakeKube(deleted=True)
         action = _action({'state': 'absent', 'kind': 'Deployment', 'name': 'web',
                           'namespace': 'default', 'api': 'apps/v1'})
-        with patch('subprocess.run', return_value=_proc(stdout='deployment.apps/web\n')) as mock_run:
+        with kube.ctx():
             result = action.run(task_vars={})
         assert not result.get('failed'), result
-        cmd = ' '.join(mock_run.call_args[0][0])
-        assert 'deployment.apps' in cmd
+        assert kube.calls[1][1]['api_version'] == 'apps/v1'
 
     def test_noop_when_not_found(self):
+        kube = _FakeKube(deleted=False)
         action = _action({'state': 'absent', 'kind': 'ConfigMap',
                           'name': 'ghost', 'namespace': 'default'})
-        with patch('subprocess.run', return_value=_proc(stdout='')):
+        with kube.ctx():
             result = action.run(task_vars={})
         assert result['changed'] is False
 
     def test_missing_kind_and_definition_returns_failed(self):
+        kube = _FakeKube()
         action = _action({'state': 'absent', 'name': 'my-cm'})
-        result = action.run(task_vars={})
+        with kube.ctx():
+            result = action.run(task_vars={})
         assert result['failed'] is True
         assert 'kind' in result['msg'] or 'definition' in result['msg']
 
     def test_absent_with_single_object_definition(self):
+        kube = _FakeKube(deleted=True)
         action = _action({'state': 'absent', 'definition': _obj('my-cm', 'ConfigMap', 'default')})
-        with patch('subprocess.run', return_value=_proc(stdout='configmap/my-cm\n')):
+        with kube.ctx():
             result = action.run(task_vars={})
         assert not result.get('failed'), result
         assert result['changed'] is True
+        assert kube.calls[1][1]['name'] == 'my-cm'
 
     def test_absent_with_single_object_definition_noop_when_not_found(self):
+        kube = _FakeKube(deleted=False)
         action = _action({'state': 'absent', 'definition': _obj('ghost', 'ConfigMap', 'default')})
-        with patch('subprocess.run', return_value=_proc(stdout='')):
+        with kube.ctx():
             result = action.run(task_vars={})
         assert not result.get('failed'), result
         assert result['changed'] is False
 
     def test_absent_with_multidoc_definition(self):
-        multidoc = _load_template('rbac_multidoc.yml')
-        # Three sequential delete calls: all return something deleted.
-        action = _action({'state': 'absent', 'definition': multidoc})
-        side = [_proc(stdout='serviceaccount/registry-creds\n'),
-                _proc(stdout='clusterrole/registry-creds-reader\n'),
-                _proc(stdout='clusterrolebinding/registry-creds-binding\n')]
-        with patch('subprocess.run', side_effect=side):
+        kube = _FakeKube(deleted=True)
+        action = _action({'state': 'absent', 'definition': _load_template('rbac_multidoc.yml')})
+        with kube.ctx():
             result = action.run(task_vars={})
         assert not result.get('failed'), result
         assert result['changed'] is True
+        assert [kw['kind'] for op, kw in kube.calls if op == 'delete'] == [
+            'ServiceAccount', 'ClusterRole', 'ClusterRoleBinding']
 
     def test_absent_with_multidoc_definition_noop_when_all_gone(self):
-        multidoc = _load_template('rbac_multidoc.yml')
-        action = _action({'state': 'absent', 'definition': multidoc})
-        with patch('subprocess.run', return_value=_proc(stdout='')):
+        kube = _FakeKube(deleted=False)
+        action = _action({'state': 'absent', 'definition': _load_template('rbac_multidoc.yml')})
+        with kube.ctx():
             result = action.run(task_vars={})
         assert not result.get('failed'), result
         assert result['changed'] is False
 
     def test_absent_with_definition_missing_name_returns_failed(self):
+        kube = _FakeKube()
         bad_obj = {'apiVersion': 'v1', 'kind': 'ConfigMap', 'metadata': {}}
         action = _action({'state': 'absent', 'definition': bad_obj})
-        result = action.run(task_vars={})
+        with kube.ctx():
+            result = action.run(task_vars={})
         assert result['failed'] is True
         assert 'metadata.name' in result['msg']
 
     def test_absent_with_definition_delete_failure_returns_failed(self):
+        kube = _FakeKube(delete_outcomes=[_err('forbidden')])
         action = _action({'state': 'absent', 'definition': _obj('my-cm', 'ConfigMap', 'default')})
-        with patch('subprocess.run', return_value=_proc(1, stderr='forbidden')):
+        with kube.ctx():
             result = action.run(task_vars={})
         assert result['failed'] is True
         assert 'forbidden' in result['msg']
 
     def test_delete_failure_returns_failed(self):
+        kube = _FakeKube(delete_outcomes=[_err('forbidden')])
         action = _action({'state': 'absent', 'kind': 'ConfigMap', 'name': 'my-cm'})
-        with patch('subprocess.run', return_value=_proc(1, stderr='forbidden')):
+        with kube.ctx():
             result = action.run(task_vars={})
         assert result['failed'] is True
         assert 'forbidden' in result['msg']
 
     def test_deletes_by_label_selector(self):
+        kube = _FakeKube(deleted=True)
         action = _action({'state': 'absent', 'kind': 'ConfigMap',
                           'label_selectors': ['app=test'], 'namespace': 'default'})
-        with patch('subprocess.run', return_value=_proc(stdout='configmap/test-cm\n')) as mock_run:
+        with kube.ctx():
             result = action.run(task_vars={})
-        cmd = mock_run.call_args[0][0]
-        assert '--selector' in cmd
+        assert kube.calls[1][1]['label_selectors'] == ['app=test']
+        assert kube.calls[1][1]['name'] is None
         assert result['changed'] is True
 
 
@@ -948,74 +727,76 @@ class TestK8sFastPathAbsent:
 # ------------------------------------------------------------------ #
 class TestK8sFastPathPatched:
     def test_patches_resource(self):
-        live = _obj()
-        patched = _obj()
+        patched = _obj('my-cm')
         patched['metadata']['labels'] = {'env': 'test'}
+        kube = _FakeKube(existing=_obj('my-cm'), patched=patched)
         action = _action({'state': 'patched', 'kind': 'ConfigMap',
                           'name': 'my-cm', 'namespace': 'default',
                           'definition': {'metadata': {'labels': {'env': 'test'}}}})
-        with patch('subprocess.run',
-                   side_effect=[_proc(stdout=json.dumps(live)),
-                                _proc(stdout=json.dumps(patched))]) as mock_run:
+        with kube.ctx():
             result = action.run(task_vars={})
         assert not result.get('failed'), result
         assert result['changed'] is True
-        assert [c[0][0][1] for c in mock_run.call_args_list] == ['get', 'patch']
+        assert kube.ops() == ['get', 'patch']
 
     def test_missing_resource_is_not_created(self):
         """Genuine warns and leaves the cluster alone rather than creating."""
+        kube = _FakeKube(existing=None)
         action = _action({'state': 'patched', 'kind': 'ConfigMap', 'name': 'ghost',
                           'namespace': 'default',
                           'definition': {'metadata': {'labels': {'env': 'test'}}}})
-        with patch('subprocess.run', return_value=_proc(stdout='')) as mock_run:
+        with kube.ctx():
             result = action.run(task_vars={})
         assert not result.get('failed'), result
         assert result['changed'] is False
-        assert mock_run.call_count == 1                      # get only, no create
+        assert kube.ops() == ['get']                      # get only, no create
         assert 'patched' in result['warnings'][0]
 
     def test_missing_kind_returns_failed(self):
+        kube = _FakeKube()
         action = _action({'state': 'patched', 'name': 'cm',
                           'definition': {'metadata': {}}})
-        result = action.run(task_vars={})
+        with kube.ctx():
+            result = action.run(task_vars={})
         assert result['failed'] is True
         assert 'kind' in result['msg']
 
     def test_missing_name_returns_failed(self):
+        kube = _FakeKube()
         action = _action({'state': 'patched', 'kind': 'ConfigMap',
                           'definition': {'metadata': {}}})
-        result = action.run(task_vars={})
+        with kube.ctx():
+            result = action.run(task_vars={})
         assert result['failed'] is True
         assert 'name' in result['msg']
 
     def test_missing_definition_returns_failed(self):
+        kube = _FakeKube()
         action = _action({'state': 'patched', 'kind': 'ConfigMap', 'name': 'cm'})
-        result = action.run(task_vars={})
+        with kube.ctx():
+            result = action.run(task_vars={})
         assert result['failed'] is True
         assert 'definition' in result['msg']
 
     def test_patch_failure_returns_failed(self):
         """Every merge_type is tried; the last error surfaces."""
+        kube = _FakeKube(existing=_obj('cm'), patch_outcomes=[
+            _err('strategic unsupported'), _err('patch rejected')])
         action = _action({'state': 'patched', 'kind': 'ConfigMap', 'name': 'cm',
                           'definition': {'metadata': {'labels': {'x': 'y'}}}})
-        side = [_proc(stdout=json.dumps(_obj())),
-                _proc(1, stderr='strategic unsupported'),
-                _proc(1, stderr='patch rejected')]
-        with patch('subprocess.run', side_effect=side):
+        with kube.ctx():
             result = action.run(task_vars={})
         assert result['failed'] is True
         assert 'patch rejected' in result['msg']
 
     def test_merge_type_forwarded(self):
-        obj = _proc(stdout=json.dumps(_obj()))
+        kube = _FakeKube(existing=_obj('cm'))
         action = _action({'state': 'patched', 'kind': 'ConfigMap', 'name': 'cm',
                           'definition': {'metadata': {}},
                           'merge_type': 'json'})
-        with patch('subprocess.run', side_effect=[obj, obj]) as mock_run:
+        with kube.ctx():
             action.run(task_vars={})
-        cmd = mock_run.call_args[0][0]
-        idx = cmd.index('--type')
-        assert cmd[idx + 1] == 'json'
+        assert kube.calls[-1][1]['merge_type'] == 'json'
 
 
 # ------------------------------------------------------------------ #
@@ -1023,8 +804,10 @@ class TestK8sFastPathPatched:
 # ------------------------------------------------------------------ #
 class TestK8sFastPathUnknownState:
     def test_unknown_state_returns_failed(self):
+        kube = _FakeKube()
         action = _action({'state': 'bogus', 'kind': 'ConfigMap'})
-        result = action.run(task_vars={})
+        with kube.ctx():
+            result = action.run(task_vars={})
         assert result['failed'] is True
         assert 'unsupported state' in result['msg']
 
@@ -1064,16 +847,6 @@ class TestK8sFallback:
             action.run(task_vars={})
         mock.assert_called_once()
 
-    def test_apply_false_stays_on_the_fast_path(self):
-        """apply=false is the kubernetes.core default (create-or-patch); the fast
-        path implements it, so there is nothing to delegate."""
-        action = _action({'definition': _obj(), 'apply': False})
-        with patch('subprocess.run',
-                   side_effect=[_proc(stdout=''), _proc(stdout=json.dumps(_obj()))]):
-            result = action.run(task_vars={})
-        assert not result.get('failed'), result
-        assert result[FAST_PLUGIN_MARKER] is True
-
     def test_fallback_result_is_unmarked(self):
         action = _action({'definition': _obj()}, local=False)
         with mock_collection_run(FQCN, {'changed': False, 'result': {}}):
@@ -1090,8 +863,8 @@ class TestK8sFallback:
 class TestK8sGenuineMissing:
     """The overrides now live in aflp.kubernetes_core and delegate to the genuine
     kubernetes.core collection for non-local / become tasks and for unsupported
-    args (wait/template). When that collection is absent, those paths fail with
-    an actionable message rather than running or recursing."""
+    args (wait/template/apply). When that collection is absent, those paths fail
+    with an actionable message rather than running or recursing."""
 
     def test_non_local_without_genuine_fails(self, monkeypatch):
         mod = _load_plugin('k8s', plugin_dir=PLUGIN_DIR)

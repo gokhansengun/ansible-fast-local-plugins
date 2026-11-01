@@ -1,16 +1,21 @@
 from __future__ import annotations
 
-import json
 import os
-import subprocess
+import sys
 
 from ansible.module_utils.common.text.converters import to_native
 from ansible.plugins.action import ActionBase
 from ansible.utils.display import Display
 
+# Make the sibling client helper importable without requiring this dir on sys.path.
+_plugin_dir = os.path.dirname(os.path.abspath(__file__))
+if _plugin_dir not in sys.path:
+    sys.path.insert(0, _plugin_dir)
+import _kube_client as _kube  # noqa: E402
+
 display = Display()
 
-FAST_K8S_INFO_VERSION = '1.0'
+FAST_K8S_INFO_VERSION = '2.0'
 
 # Genuine kubernetes.core k8s_info argspec aliases (module_utils/args_common.py),
 # folded onto canonical names at the top of run(). Keep in sync with the pinned
@@ -25,10 +30,11 @@ _ARG_ALIASES = {
 # Arguments the in-process fast path honours (canonical names; aliases are
 # folded first). Anything else delegates to the genuine collection so its
 # behaviour is preserved rather than silently ignored. validate_certs is
-# conditional (an explicit true also delegates).
+# conditional (an explicit true also delegates), and kubeconfig only as a path
+# (genuine also accepts the file's content as a dict).
 _SUPPORTED_ARGS = frozenset({
     'kind', 'api_version', 'name', 'namespace', 'label_selectors',
-    'field_selectors', 'kubeconfig', 'context', 'binary_path', 'validate_certs',
+    'field_selectors', 'kubeconfig', 'context', 'validate_certs',
 })
 
 
@@ -107,62 +113,6 @@ def _load_standard_action():
     return _Standard
 
 
-def _resource_type(kind, api_version):
-    """Return the kubectl resource type string for the given kind and api_version.
-
-    Core API resources (api_version='v1') are referenced by lowercase kind alone.
-    Non-core resources are referenced as 'kind.group' so kubectl routes to the
-    correct API group without relying on short-name aliases.
-    """
-    if '/' in api_version:
-        group = api_version.split('/')[0]
-        return '%s.%s' % (kind.lower(), group)
-    return kind.lower()
-
-
-def _kubectl_get(kind, api_version, name, namespace, label_selectors,
-                 field_selectors, kubeconfig, context, binary_path, insecure=False):
-    """Run kubectl get and return parsed JSON. Raises RuntimeError on failure."""
-    cmd = [binary_path, 'get', _resource_type(kind, api_version), '--output=json']
-
-    if name:
-        cmd.append(name)
-    if namespace:
-        cmd += ['--namespace', namespace]
-    if label_selectors:
-        cmd += ['--selector', ','.join(label_selectors)]
-    if field_selectors:
-        cmd += ['--field-selector', ','.join(field_selectors)]
-    if kubeconfig:
-        cmd += ['--kubeconfig', kubeconfig]
-    if context:
-        cmd += ['--context', context]
-    if insecure:
-        cmd.append('--insecure-skip-tls-verify')
-
-    try:
-        proc = subprocess.run(cmd, capture_output=True, text=True)
-    except Exception as e:
-        raise RuntimeError('failed to run kubectl: %s' % to_native(e))
-
-    if proc.returncode != 0:
-        # A NotFound for a named resource is not an error: genuine k8s_info
-        # returns an empty list so callers can do `until: r.resources | length == 0`.
-        # The API status reason '(NotFound)' is specific to a missing resource and
-        # won't match unrelated failures (e.g. a missing kubeconfig file).
-        if '(NotFound)' in (proc.stderr or ''):
-            return []
-        raise RuntimeError(proc.stderr.strip())
-
-    try:
-        data = json.loads(proc.stdout)
-    except json.JSONDecodeError as e:
-        raise RuntimeError('failed to parse kubectl output: %s' % to_native(e))
-
-    # kubectl returns a List when no name is given, a single object when name is given.
-    return data.get('items', [data])
-
-
 def mark_fast_result(result):
     """Stamp a successful fast-path result so tests can confirm the in-process
     override handled the task (the delegated fallback returns it absent)."""
@@ -198,11 +148,14 @@ class ActionModule(ActionBase):
         )
 
         unsupported = set(args) - _SUPPORTED_ARGS
-        # validate_certs=false maps onto kubectl --insecure-skip-tls-verify; an
+        # validate_certs=false switches TLS verification off on the client; an
         # explicit true would have to *enforce* verification over whatever the
-        # kubeconfig says, which only the genuine client can do.
+        # kubeconfig says, which only the genuine client does.
         if _bool_arg(args.get('validate_certs')):
             unsupported = unsupported | {'validate_certs'}
+        # genuine also takes the kubeconfig's content as a dict; the fast path only a path
+        if args.get('kubeconfig') is not None and not isinstance(args.get('kubeconfig'), str):
+            unsupported = unsupported | {'kubeconfig'}
         if not _is_local(conn) or self._play_context.become or unsupported:
             extra_reasons = None
             if unsupported:
@@ -233,33 +186,35 @@ class ActionModule(ActionBase):
             display.warning(
                 'fast_k8s_info: become cannot be honoured because no genuine '
                 'kubernetes.core collection is installed; continuing with the '
-                'local kubectl fast path (become has no effect on API queries)'
+                'in-process fast path (become has no effect on API queries)'
             )
 
         return mark_fast_result(self._run_local(args, result))
 
     def _run_local(self, args, result):
-        display.debug('fast_k8s_info: local connection, calling kubectl directly')
+        display.debug('fast_k8s_info: local connection, querying the API server in-process')
 
         kind = args.get('kind')
         if not kind:
             return dict(failed=True, msg='kind is required')
 
         try:
-            resources = _kubectl_get(
+            client = _kube.client_for(
+                kubeconfig=args.get('kubeconfig'),
+                context=args.get('context'),
+                insecure=_bool_arg(args.get('validate_certs')) is False,
+            )
+            resources = _kube.find(
+                client,
                 kind=kind,
-                api_version=args.get('api_version', 'v1'),
+                api_version=args.get('api_version') or 'v1',
                 name=args.get('name'),
                 namespace=args.get('namespace'),
                 label_selectors=_as_list(args.get('label_selectors')),
                 field_selectors=_as_list(args.get('field_selectors')),
-                kubeconfig=args.get('kubeconfig'),
-                context=args.get('context'),
-                insecure=_bool_arg(args.get('validate_certs')) is False,
-                binary_path=args.get('binary_path') or 'kubectl',
             )
-        except RuntimeError as e:
+        except _kube.KubeError as e:
             return dict(failed=True, msg=to_native(e))
 
-        result.update(dict(changed=False, resources=resources))
+        result.update(dict(changed=False, api_found=True, resources=resources))
         return result

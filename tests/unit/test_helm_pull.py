@@ -89,12 +89,16 @@ class TestHelmPullFastPath:
         assert result['rc'] == 1
         assert 'boom' in result['stderr']
 
-    def test_invalid_binary_returns_failed(self):
+    def test_nonexistent_binary_path_delegates(self):
+        # a binary_path that resolves to nothing is "helm missing": delegate to
+        # the genuine module (which reports its own error) instead of failing on the exec
         action = _action({'chart_ref': 'bitnami/nginx', 'destination': '/tmp',
                           'binary_path': '/nonexistent/helm'})
-        result = action.run(task_vars={})
-        assert result['failed'] is True
-        assert 'failed to run helm' in result['msg']
+        with patch.object(action, '_execute_module',
+                          return_value={'failed': True, 'msg': 'genuine ran'}) as m:
+            result = action.run(task_vars={})
+        m.assert_called_once()
+        assert result['msg'] == 'genuine ran'
 
     def test_passes_version_and_repo(self, tmp_path):
         rec = tmp_path / 'args.txt'
@@ -173,3 +177,33 @@ class TestHelmPullFallback:
         with patch.object(action, '_execute_module', return_value={'changed': True}):
             result = action.run(task_vars={})
         assert FAST_PLUGIN_MARKER not in result
+
+
+class TestHelmPullMissingBinary:
+    """The provisioner image ships no helm: with the binary off PATH every task
+    delegates to the genuine collection instead of failing on the exec."""
+
+    def test_missing_helm_delegates(self):
+        action = _action({'chart_ref': 'bitnami/nginx'})
+        with patch('shutil.which', return_value=None), \
+                patch.object(action, '_execute_module', return_value={'changed': True}) as mock:
+            result = action.run(task_vars={})
+        mock.assert_called_once()
+        assert FAST_PLUGIN_MARKER not in result
+
+    def test_custom_binary_path_missing_delegates(self):
+        action = _action({'chart_ref': 'bitnami/nginx', 'binary_path': '/opt/helm/helm'})
+        with patch('shutil.which', return_value=None) as which, \
+                patch.object(action, '_execute_module', return_value={'changed': True}) as mock:
+            action.run(task_vars={})
+        which.assert_called_with('/opt/helm/helm')
+        mock.assert_called_once()
+
+    def test_strict_mode_names_the_missing_binary(self, monkeypatch):
+        from ansible.errors import AnsibleActionFail
+        monkeypatch.setenv('AFLP_STRICT', '1')
+        monkeypatch.delenv('AFLP_DISABLE', raising=False)
+        action = _action({'chart_ref': 'bitnami/nginx'})
+        with patch('shutil.which', return_value=None):
+            with pytest.raises(AnsibleActionFail, match='helm not on PATH'):
+                action.run(task_vars={})

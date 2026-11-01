@@ -4,6 +4,7 @@ import os
 import sys
 
 import pytest
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.abspath(
     os.path.join(os.path.dirname(__file__), '../../ansible/plugins/action_plugins')
@@ -104,11 +105,14 @@ class TestHelmInfoFastPath:
         assert result['failed'] is True
         assert 'boom' in result['msg']
 
-    def test_invalid_binary_returns_failed(self):
+    def test_nonexistent_binary_path_delegates(self):
+        # a binary_path that resolves to nothing is "helm missing": delegate to
+        # genuine (which reports its own error) instead of failing on the exec
         action = _action({'release_name': 'r', 'binary_path': '/nonexistent/helm'})
-        result = action.run(task_vars={})
-        assert result['failed'] is True
-        assert 'failed to run helm' in result['msg']
+        with mock_collection_run(FQCN, {'failed': True, 'msg': 'genuine ran'}) as mock:
+            result = action.run(task_vars={})
+        mock.assert_called_once()
+        assert result['msg'] == 'genuine ran'
 
     def test_release_state_filter_excludes_unmatched(self, tmp_path):
         # status reports 'deployed', but only 'failed' is accepted -> no status.
@@ -184,3 +188,42 @@ class TestHelmInfoGenuineMissing:
         result = action.run(task_vars={})
         assert result['failed'] is True
         assert 'not installed' in result['msg']
+
+
+class TestHelmInfoMissingBinary:
+    """The provisioner image ships no helm: with the binary off PATH every task
+    delegates to the genuine collection instead of failing on the exec."""
+
+    def test_missing_helm_delegates(self):
+        action = _action({'release_name': 'r'})
+        with patch('shutil.which', return_value=None), \
+                mock_collection_run(FQCN, {'changed': False, 'status': {}}) as mock:
+            result = action.run(task_vars={})
+        mock.assert_called_once()
+        assert FAST_PLUGIN_MARKER not in result
+
+    def test_custom_binary_path_missing_delegates(self):
+        action = _action({'release_name': 'r', 'binary_path': '/opt/helm/helm'})
+        with patch('shutil.which', return_value=None) as which, \
+                mock_collection_run(FQCN, {'changed': False, 'status': {}}) as mock:
+            action.run(task_vars={})
+        which.assert_called_with('/opt/helm/helm')
+        mock.assert_called_once()
+
+    def test_strict_mode_names_the_missing_binary(self, monkeypatch):
+        from ansible.errors import AnsibleActionFail
+        monkeypatch.setenv('AFLP_STRICT', '1')
+        monkeypatch.delenv('AFLP_DISABLE', raising=False)
+        action = _action({'release_name': 'r'})
+        with patch('shutil.which', return_value=None):
+            with pytest.raises(AnsibleActionFail, match='helm not on PATH'):
+                action.run(task_vars={})
+
+    def test_missing_helm_without_genuine_fails(self, monkeypatch):
+        mod = _load_plugin('helm_info', plugin_dir=PLUGIN_DIR)
+        monkeypatch.setattr(mod, '_load_standard_action', lambda: None)
+        action = _action({'release_name': 'r'})
+        with patch('shutil.which', return_value=None):
+            result = action.run(task_vars={})
+        assert result['failed'] is True
+        assert 'not on PATH' in result['msg']

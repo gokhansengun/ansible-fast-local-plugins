@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import tempfile
 
 import pytest
 
@@ -26,6 +27,28 @@ def _run(playbook_file, inventory=None, extra_vars=None, env=None):
     run_env = {**os.environ, **env} if env else None
     result = subprocess.run(cmd, capture_output=True, text=True, cwd='/workspace', env=run_env)
     return result
+
+
+def _path_without(*names):
+    """A PATH equivalent to the current one minus the named executables.
+
+    Every executable on PATH is symlinked into a temp dir except ``names``, so
+    a playbook run with it sees the same tools as usual but, e.g., no kubectl
+    and no helm, the way the slim provisioner image does.
+    """
+    bin_dir = tempfile.mkdtemp(prefix='aflp-path-')
+    seen = set()
+    for directory in os.environ.get('PATH', '').split(os.pathsep):
+        if not os.path.isdir(directory):
+            continue
+        for entry in os.listdir(directory):
+            if entry in names or entry in seen:
+                continue
+            source = os.path.join(directory, entry)
+            if os.access(source, os.X_OK) and not os.path.isdir(source):
+                os.symlink(source, os.path.join(bin_dir, entry))
+                seen.add(entry)
+    return bin_dir
 
 
 def _assert_playbook(result):
@@ -284,6 +307,28 @@ def test_kubernetes_fallback_to_genuine():
 @pytest.mark.integration
 def test_k8s():
     _assert_playbook(_run(os.path.join(PLAYBOOK_DIR, 'test_k8s.yml')))
+
+
+@pytest.mark.integration
+def test_kubernetes_fast_paths_need_no_cli_tools():
+    """k8s / k8s_info / find_next_helm_release_number talk to the API server
+    in-process (kubernetes client); they must stay on the fast path, marker and
+    all, when neither kubectl nor helm is on PATH (the slim provisioner image)."""
+    _assert_playbook(_run(
+        os.path.join(PLAYBOOK_DIR, 'test_no_cli_tools.yml'),
+        env={'PATH': _path_without('kubectl', 'helm')},
+    ))
+
+
+@pytest.mark.integration
+def test_helm_overrides_delegate_without_helm_on_path():
+    """The helm overrides need the binary; without it they delegate to the genuine
+    collection (whose modules need helm too, so the task fails there) rather than
+    failing on the exec. The marker must be absent and the error genuine's."""
+    _assert_playbook(_run(
+        os.path.join(PLAYBOOK_DIR, 'test_helm_without_binary.yml'),
+        env={'PATH': _path_without('helm')},
+    ))
 
 
 @pytest.mark.integration

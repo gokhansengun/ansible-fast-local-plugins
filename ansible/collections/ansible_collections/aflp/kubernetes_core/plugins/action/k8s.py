@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import os
-import subprocess
+import sys
 
 import yaml
 
@@ -10,9 +10,15 @@ from ansible.module_utils.common.text.converters import to_native
 from ansible.plugins.action import ActionBase
 from ansible.utils.display import Display
 
+# Make the sibling client helper importable without requiring this dir on sys.path.
+_plugin_dir = os.path.dirname(os.path.abspath(__file__))
+if _plugin_dir not in sys.path:
+    sys.path.insert(0, _plugin_dir)
+import _kube_client as _kube  # noqa: E402
+
 display = Display()
 
-FAST_K8S_VERSION = '1.1'
+FAST_K8S_VERSION = '2.0'
 
 # Patch strategies kubernetes.core's update() tries, in order, when the task
 # sets no merge_type.
@@ -37,11 +43,12 @@ _ARG_ALIASES = {
 # Arguments the in-process fast path honours (canonical names; aliases are
 # folded first). Anything else delegates to the genuine collection so its
 # behaviour is preserved rather than silently ignored. wait/wait_condition/
-# template/apply are listed because dedicated gates below delegate them, and
-# validate_certs is conditional (an explicit true also delegates).
+# template/apply/server_side_apply are listed because dedicated gates below
+# delegate them, validate_certs is conditional (an explicit true also
+# delegates), and kubeconfig only as a path (genuine also accepts a dict).
 _SUPPORTED_ARGS = frozenset({
     'state', 'kind', 'api_version', 'name', 'namespace', 'resource_definition',
-    'src', 'kubeconfig', 'context', 'binary_path', 'force', 'label_selectors',
+    'src', 'kubeconfig', 'context', 'force', 'label_selectors',
     'field_selectors', 'merge_type', 'server_side_apply', 'validate_certs',
     'wait', 'wait_condition', 'template', 'apply',
 })
@@ -120,14 +127,6 @@ def _load_standard_action():
     except ImportError:
         return None
     return _Standard
-
-
-def _resource_type(kind, api_version):
-    """Return the kubectl resource type string (e.g. 'deployment.apps' for apps/v1)."""
-    if '/' in api_version:
-        group = api_version.split('/')[0]
-        return '%s.%s' % (kind.lower(), group)
-    return kind.lower()
 
 
 def _to_manifest_str(definition):
@@ -246,245 +245,6 @@ def _objects_match(before, after):
     return _without_volatile_metadata(before) == _without_volatile_metadata(after)
 
 
-def _kubectl_get(kind, api_version, name, namespace, kubeconfig, context,
-                 binary_path, insecure=False):
-    """Return the live resource as a dict, or None when it does not exist.
-
-    Raises RuntimeError on any other kubectl failure (unknown kind, bad
-    kubeconfig, forbidden, ...).
-    """
-    cmd = [binary_path, 'get', _resource_type(kind, api_version), name,
-           '--ignore-not-found', '--output=json']
-    if namespace:
-        cmd += ['--namespace', namespace]
-    if kubeconfig:
-        cmd += ['--kubeconfig', kubeconfig]
-    if context:
-        cmd += ['--context', context]
-    if insecure:
-        cmd.append('--insecure-skip-tls-verify')
-
-    try:
-        proc = subprocess.run(cmd, capture_output=True, text=True)
-    except Exception as e:
-        raise RuntimeError('failed to run kubectl get: %s' % to_native(e))
-
-    if proc.returncode != 0:
-        raise RuntimeError(proc.stderr.strip())
-
-    out = proc.stdout.strip()
-    if not out:
-        return None
-    try:
-        return json.loads(out)
-    except json.JSONDecodeError as e:
-        raise RuntimeError('failed to parse kubectl get output: %s' % to_native(e))
-
-
-def _kubectl_diff(manifest_str, src, kubeconfig, context, binary_path, insecure=False):
-    """Run kubectl diff to detect whether applying would change cluster state.
-
-    Returns True if there are differences (apply would change something) or
-    the resource does not yet exist. Returns False when the cluster already
-    matches the manifest exactly. Raises RuntimeError on unexpected errors.
-    """
-    cmd = [binary_path, 'diff']
-    if src:
-        cmd += ['-f', src]
-    else:
-        cmd += ['-f', '-']
-    if kubeconfig:
-        cmd += ['--kubeconfig', kubeconfig]
-    if context:
-        cmd += ['--context', context]
-    if insecure:
-        cmd.append('--insecure-skip-tls-verify')
-
-    try:
-        proc = subprocess.run(
-            cmd,
-            input=manifest_str if not src else None,
-            capture_output=True,
-            text=True,
-        )
-    except Exception as e:
-        raise RuntimeError('failed to run kubectl diff: %s' % to_native(e))
-
-    if proc.returncode == 0:
-        return False  # no differences
-    if proc.returncode == 1:
-        return True   # differences found
-    # Any other exit code is a genuine error (e.g. permission denied, bad kubeconfig).
-    raise RuntimeError('kubectl diff error (rc=%d): %s' % (proc.returncode, proc.stderr.strip()))
-
-
-def _kubectl_apply(manifest_str, src, server_side, field_manager, force_conflicts,
-                   kubeconfig, context, binary_path, insecure=False):
-    """Run kubectl apply and return the resulting resource object.
-
-    Only reached when the task sets apply=true.  force_conflicts comes from the
-    server_side_apply dict, not from the task's force argument: kubernetes.core
-    ignores force in the apply path (and its force means replace, never
-    kubectl apply --force, which deletes and recreates the resource).
-
-    Raises RuntimeError on failure.
-    """
-    cmd = [binary_path, 'apply', '--output=json']
-    if src:
-        cmd += ['-f', src]
-    else:
-        cmd += ['-f', '-']
-    if server_side:
-        cmd.append('--server-side')
-        if field_manager:
-            cmd += ['--field-manager', field_manager]
-        if force_conflicts:
-            cmd.append('--force-conflicts')
-    if kubeconfig:
-        cmd += ['--kubeconfig', kubeconfig]
-    if context:
-        cmd += ['--context', context]
-    if insecure:
-        cmd.append('--insecure-skip-tls-verify')
-
-    try:
-        proc = subprocess.run(
-            cmd,
-            input=manifest_str if not src else None,
-            capture_output=True,
-            text=True,
-        )
-    except Exception as e:
-        raise RuntimeError('failed to run kubectl apply: %s' % to_native(e))
-
-    if proc.returncode != 0:
-        raise RuntimeError(proc.stderr.strip())
-
-    try:
-        return json.loads(proc.stdout)
-    except json.JSONDecodeError:
-        return {}
-
-
-def _kubectl_stdin_verb(verb, manifest_str, kubeconfig, context, binary_path,
-                        insecure=False):
-    """Run `kubectl <verb> -f -` with the manifest on stdin and return the object.
-
-    Raises RuntimeError on failure.
-    """
-    cmd = [binary_path, verb, '-f', '-', '--output=json']
-    if kubeconfig:
-        cmd += ['--kubeconfig', kubeconfig]
-    if context:
-        cmd += ['--context', context]
-    if insecure:
-        cmd.append('--insecure-skip-tls-verify')
-
-    try:
-        proc = subprocess.run(cmd, input=manifest_str, capture_output=True, text=True)
-    except Exception as e:
-        raise RuntimeError('failed to run kubectl %s: %s' % (verb, to_native(e)))
-
-    if proc.returncode != 0:
-        raise RuntimeError(proc.stderr.strip())
-
-    try:
-        return json.loads(proc.stdout)
-    except json.JSONDecodeError:
-        return {}
-
-
-def _kubectl_create(manifest_str, kubeconfig, context, binary_path, insecure=False):
-    """Create a resource that does not exist yet (kubernetes.core's create())."""
-    return _kubectl_stdin_verb('create', manifest_str, kubeconfig, context,
-                               binary_path, insecure=insecure)
-
-
-def _kubectl_replace(manifest_str, kubeconfig, context, binary_path, insecure=False):
-    """Overwrite an existing resource (kubernetes.core's replace(), i.e. force=true).
-
-    This is a PUT, not a delete-and-recreate.
-    """
-    return _kubectl_stdin_verb('replace', manifest_str, kubeconfig, context,
-                               binary_path, insecure=insecure)
-
-
-def _kubectl_delete(kind, api_version, name, namespace, label_selectors,
-                    field_selectors, kubeconfig, context, binary_path, insecure=False):
-    """Delete resource(s).  Returns True if something was actually deleted.
-
-    Uses --ignore-not-found so a missing resource is not an error.
-    Raises RuntimeError on unexpected kubectl failures.
-    """
-    cmd = [binary_path, 'delete', _resource_type(kind, api_version),
-           '--ignore-not-found', '--output=name']
-    if name:
-        cmd.append(name)
-    else:
-        if label_selectors:
-            cmd += ['--selector', ','.join(label_selectors)]
-        if field_selectors:
-            cmd += ['--field-selector', ','.join(field_selectors)]
-    if namespace:
-        cmd += ['--namespace', namespace]
-    if kubeconfig:
-        cmd += ['--kubeconfig', kubeconfig]
-    if context:
-        cmd += ['--context', context]
-    if insecure:
-        cmd.append('--insecure-skip-tls-verify')
-
-    try:
-        proc = subprocess.run(cmd, capture_output=True, text=True)
-    except Exception as e:
-        raise RuntimeError('failed to run kubectl delete: %s' % to_native(e))
-
-    if proc.returncode != 0:
-        raise RuntimeError(proc.stderr.strip())
-
-    return bool(proc.stdout.strip())
-
-
-def _kubectl_patch(kind, api_version, name, namespace, patch_data, merge_type,
-                   kubeconfig, context, binary_path, insecure=False):
-    """Run kubectl patch and return the patched resource object.
-
-    Raises RuntimeError on failure.
-    """
-    _type_map = {
-        'strategic-merge': 'strategic',
-        'merge': 'merge',
-        'json': 'json',
-        'strategic': 'strategic',
-    }
-    patch_type = _type_map.get(merge_type or 'strategic', 'strategic')
-    patch_str = json.dumps(patch_data) if isinstance(patch_data, (dict, list)) else str(patch_data)
-
-    cmd = [binary_path, 'patch', _resource_type(kind, api_version), name,
-           '--patch', patch_str, '--type', patch_type, '--output=json']
-    if namespace:
-        cmd += ['--namespace', namespace]
-    if kubeconfig:
-        cmd += ['--kubeconfig', kubeconfig]
-    if context:
-        cmd += ['--context', context]
-    if insecure:
-        cmd.append('--insecure-skip-tls-verify')
-
-    try:
-        proc = subprocess.run(cmd, capture_output=True, text=True)
-    except Exception as e:
-        raise RuntimeError('failed to run kubectl patch: %s' % to_native(e))
-
-    if proc.returncode != 0:
-        raise RuntimeError(proc.stderr.strip())
-
-    try:
-        return json.loads(proc.stdout)
-    except json.JSONDecodeError as e:
-        raise RuntimeError('failed to parse kubectl patch output: %s' % to_native(e))
-
-
 def mark_fast_result(result):
     """Stamp a successful fast-path result so tests can confirm the in-process
     override handled the task (the delegated fallback returns it absent)."""
@@ -527,11 +287,14 @@ class ActionModule(ActionBase):
         )
 
         unsupported = set(args) - _SUPPORTED_ARGS
-        # validate_certs=false maps onto kubectl --insecure-skip-tls-verify; an
+        # validate_certs=false switches TLS verification off on the client; an
         # explicit true would have to *enforce* verification over whatever the
-        # kubeconfig says, which only the genuine client can do.
+        # kubeconfig says, which only the genuine client does.
         if _bool_arg(args.get('validate_certs')):
             unsupported = unsupported | {'validate_certs'}
+        # genuine also takes the kubeconfig's content as a dict; the fast path only a path
+        if args.get('kubeconfig') is not None and not isinstance(args.get('kubeconfig'), str):
+            unsupported = unsupported | {'kubeconfig'}
         if not _is_local(conn) or self._play_context.become or unsupported:
             extra_reasons = None
             if unsupported:
@@ -558,27 +321,32 @@ class ActionModule(ActionBase):
             display.warning(
                 'fast_k8s: become cannot be honoured because no genuine '
                 'kubernetes.core collection is installed; continuing with the '
-                'local kubectl fast path (become has no effect on API calls)'
+                'in-process fast path (become has no effect on API calls)'
             )
 
-        # wait/template require complex logic not worth reimplementing; delegate.
+        # wait/template need logic not worth reimplementing, and apply (client-side
+        # three-way merge against last-applied-configuration, or server-side apply)
+        # is genuine's own implementation, not a kubectl verb any more; delegate.
+        delegated = []
         if _bool_arg(args.get('wait')) or args.get('wait_condition') or args.get('template'):
-            _strict_guard(conn, self._play_context,
-                          extra_reasons=['wait/wait_condition/template'])
-            display.debug('fast_k8s: wait/template set, delegating to collection plugin')
+            delegated.append('wait/wait_condition/template')
+        if _bool_arg(args.get('apply')) or args.get('server_side_apply'):
+            delegated.append('apply/server_side_apply')
+        if delegated:
+            _strict_guard(conn, self._play_context, extra_reasons=delegated)
+            display.debug('fast_k8s: %s set, delegating to collection plugin' % ', '.join(delegated))
             _Standard = _load_standard_action()
             if _Standard is None:
                 return dict(failed=True, msg=(
-                    'kubernetes.core.k8s: wait/wait_condition/template are not '
-                    'supported by the fast local override and no genuine '
-                    'kubernetes.core collection is installed to fall back to'
-                ))
+                    'kubernetes.core.k8s: %s are not supported by the fast local '
+                    'override and no genuine kubernetes.core collection is installed '
+                    'to fall back to' % ', '.join(delegated)))
             return self._delegate(task_vars, _Standard)
 
         return mark_fast_result(self._run_local(args, result))
 
     def _run_local(self, args, result):
-        display.debug('fast_k8s: local connection, calling kubectl directly')
+        display.debug('fast_k8s: local connection, calling the API server in-process')
 
         state = args.get('state', 'present')
         kind = args.get('kind')
@@ -587,43 +355,33 @@ class ActionModule(ActionBase):
         namespace = args.get('namespace')
         definition = args.get('definition') or args.get('resource_definition')
         src = args.get('src')
-        kubeconfig = args.get('kubeconfig')
-        context = args.get('context')
-        insecure = _bool_arg(args.get('validate_certs')) is False
-        binary_path = args.get('binary_path') or 'kubectl'
         force = _bool_arg(args.get('force', False))
         label_selectors = _as_list(args.get('label_selectors'))
         field_selectors = _as_list(args.get('field_selectors'))
         merge_type = args.get('merge_type')
 
-        server_side_apply = args.get('server_side_apply')
-        server_side = bool(server_side_apply)
-        field_manager = None
-        force_conflicts = False
-        if isinstance(server_side_apply, dict):
-            field_manager = server_side_apply.get('field_manager')
-            force_conflicts = _bool_arg(server_side_apply.get('force_conflicts')) or False
+        try:
+            client = _kube.client_for(
+                kubeconfig=args.get('kubeconfig'),
+                context=args.get('context'),
+                insecure=_bool_arg(args.get('validate_certs')) is False,
+            )
+        except _kube.KubeError as e:
+            return dict(failed=True, msg=to_native(e))
 
         # ------------------------------------------------------------------ #
         # state: absent                                                        #
         # ------------------------------------------------------------------ #
         if state == 'absent':
             if kind:
-                # Explicit kind/name/namespace — original fast path.
+                # Explicit kind/name/namespace (or selectors).
                 try:
-                    changed = _kubectl_delete(
-                        kind=kind,
-                        api_version=api_version,
-                        name=name,
-                        namespace=namespace,
-                        label_selectors=label_selectors,
+                    changed = _kube.delete(
+                        client, kind=kind, api_version=api_version, name=name,
+                        namespace=namespace, label_selectors=label_selectors,
                         field_selectors=field_selectors,
-                        kubeconfig=kubeconfig,
-                        context=context,
-                        insecure=insecure,
-                        binary_path=binary_path,
                     )
-                except RuntimeError as e:
+                except _kube.KubeError as e:
                     return dict(failed=True, msg=to_native(e))
                 result.update(dict(changed=changed, result={}))
                 return result
@@ -644,19 +402,11 @@ class ActionModule(ActionBase):
                         return dict(failed=True,
                                     msg='each definition item must have kind and metadata.name')
                     try:
-                        changed = _kubectl_delete(
-                            kind=obj_kind,
-                            api_version=obj_api_version,
-                            name=obj_name,
-                            namespace=obj_namespace,
-                            label_selectors=[],
-                            field_selectors=[],
-                            kubeconfig=kubeconfig,
-                            context=context,
-                        insecure=insecure,
-                            binary_path=binary_path,
+                        changed = _kube.delete(
+                            client, kind=obj_kind, api_version=obj_api_version,
+                            name=obj_name, namespace=obj_namespace,
                         ) or changed
-                    except RuntimeError as e:
+                    except _kube.KubeError as e:
                         return dict(failed=True, msg=to_native(e))
                 result.update(dict(changed=changed, result={}))
                 return result
@@ -672,20 +422,6 @@ class ActionModule(ActionBase):
             if state == 'patched' and definition is None:
                 return dict(failed=True, msg='definition is required for state=patched')
 
-            # apply=true is the only mode with `kubectl apply` semantics.  For
-            # everything else kubernetes.core creates/replaces/patches the
-            # resource, which never prunes fields the manifest omits -- see
-            # _reconcile_object.
-            if _bool_arg(args.get('apply')):
-                return self._run_apply(
-                    result,
-                    definition=definition, src=src, kind=kind,
-                    api_version=api_version, name=name, namespace=namespace,
-                    server_side=server_side, field_manager=field_manager,
-                    force_conflicts=force_conflicts, kubeconfig=kubeconfig,
-                    context=context, insecure=insecure, binary_path=binary_path,
-                )
-
             try:
                 objects = _resolve_objects(definition, src, kind, api_version,
                                            name, namespace)
@@ -697,14 +433,7 @@ class ActionModule(ActionBase):
             results = []
             for obj in objects:
                 obj_result = self._reconcile_object(
-                    obj,
-                    state=state,
-                    force=force,
-                    merge_type=merge_type,
-                    kubeconfig=kubeconfig,
-                    context=context,
-                    insecure=insecure,
-                    binary_path=binary_path,
+                    client, obj, state=state, force=force, merge_type=merge_type,
                 )
                 if obj_result.get('failed'):
                     return obj_result
@@ -723,76 +452,14 @@ class ActionModule(ActionBase):
 
         return dict(failed=True, msg='unsupported state: %s' % state)
 
-    def _run_apply(self, result, definition, src, kind, api_version, name,
-                   namespace, server_side, field_manager, force_conflicts,
-                   kubeconfig, context, insecure, binary_path):
-        """apply=true: hand the whole manifest to `kubectl apply` in one call."""
-        if src:
-            manifest_str = None
-        elif definition is not None:
-            try:
-                manifest_str = _to_manifest_str(definition)
-            except ValueError as e:
-                return dict(failed=True, msg=to_native(e))
-        else:
-            # Build a minimal manifest from individual arguments.
-            manifest = {'apiVersion': api_version, 'kind': kind}
-            meta = {}
-            if name:
-                meta['name'] = name
-            if namespace:
-                meta['namespace'] = namespace
-            if meta:
-                manifest['metadata'] = meta
-            manifest_str = json.dumps(manifest)
+    def _reconcile_object(self, client, obj, state, force, merge_type):
+        """Bring one object to the desired state the way kubernetes.core does.
 
-        try:
-            has_changes = _kubectl_diff(
-                manifest_str=manifest_str,
-                src=src,
-                kubeconfig=kubeconfig,
-                context=context,
-                insecure=insecure,
-                binary_path=binary_path,
-            )
-        except RuntimeError as e:
-            # diff failure is non-fatal: assume changes and let apply decide.
-            display.debug('fast_k8s: kubectl diff failed (%s), assuming changes' % to_native(e))
-            has_changes = True
-
-        if not has_changes:
-            result.update(dict(changed=False, result={}, method='apply'))
-            return result
-
-        try:
-            applied = _kubectl_apply(
-                manifest_str=manifest_str,
-                src=src,
-                server_side=server_side,
-                field_manager=field_manager,
-                force_conflicts=force_conflicts,
-                kubeconfig=kubeconfig,
-                context=context,
-                insecure=insecure,
-                binary_path=binary_path,
-            )
-        except RuntimeError as e:
-            return dict(failed=True, msg=to_native(e))
-
-        result.update(dict(changed=True, result=applied, method='apply'))
-        return result
-
-    def _reconcile_object(self, obj, state, force, merge_type, kubeconfig,
-                          context, insecure, binary_path):
-        """Bring one object to the desired state without `kubectl apply`.
-
-        Mirrors kubernetes.core's perform_action(): create when the resource is
-        absent, replace when force=true, otherwise patch with each merge_type in
-        turn.  A patch only touches the fields the manifest carries -- unlike
-        `kubectl apply`, which diffs against last-applied-configuration and
-        deletes everything the manifest omits (a partial manifest applied over a
-        resource created by `kubectl apply` would null out spec.selector,
-        containers, ... and be rejected by the API server).
+        Mirrors perform_action(): create when the resource is absent, replace
+        (a PUT) when force=true, otherwise patch with each merge_type in turn.
+        A patch only touches the fields the manifest carries; nothing here
+        prunes what the manifest omits (that is apply's three-way merge, which
+        delegates to genuine).
         """
         kind = obj.get('kind')
         api_version = obj.get('apiVersion') or 'v1'
@@ -811,15 +478,9 @@ class ActionModule(ActionBase):
         existing = None
         if name:
             try:
-                existing = _kubectl_get(
-                    kind=kind, api_version=api_version, name=name,
-                    namespace=namespace, kubeconfig=kubeconfig, context=context,
-                    insecure=insecure, binary_path=binary_path,
-                )
-            except RuntimeError as e:
+                existing = _kube.get_or_none(client, kind, api_version, name, namespace)
+            except _kube.KubeError as e:
                 return dict(failed=True, msg=to_native(e))
-
-        manifest_str = json.dumps(obj)
 
         if existing is None:
             if state == 'patched':
@@ -829,21 +490,15 @@ class ActionModule(ActionBase):
                     "created as 'state' parameter has been set to 'patched'"
                     % (kind, name)])
             try:
-                created = _kubectl_create(
-                    manifest_str=manifest_str, kubeconfig=kubeconfig,
-                    context=context, insecure=insecure, binary_path=binary_path,
-                )
-            except RuntimeError as e:
+                created = _kube.create(client, obj)
+            except _kube.KubeError as e:
                 return dict(failed=True, msg=to_native(e))
             return dict(changed=True, result=created, method='create')
 
         if force:
             try:
-                replaced = _kubectl_replace(
-                    manifest_str=manifest_str, kubeconfig=kubeconfig,
-                    context=context, insecure=insecure, binary_path=binary_path,
-                )
-            except RuntimeError as e:
+                replaced = _kube.replace(client, obj)
+            except _kube.KubeError as e:
                 return dict(failed=True, msg=to_native(e))
             return dict(changed=not _objects_match(existing, replaced),
                         result=replaced, method='replace')
@@ -851,14 +506,9 @@ class ActionModule(ActionBase):
         error = None
         for strategy in _merge_types(merge_type):
             try:
-                patched = _kubectl_patch(
-                    kind=kind, api_version=api_version, name=name,
-                    namespace=namespace, patch_data=obj, merge_type=strategy,
-                    kubeconfig=kubeconfig, context=context, insecure=insecure,
-                    binary_path=binary_path,
-                )
-            except RuntimeError as e:
-                # e.g. strategic-merge is unsupported for a CRD: try the next.
+                patched = _kube.patch(client, obj, strategy)
+            except _kube.KubeError as e:
+                # e.g. strategic-merge is unsupported for a CRD (HTTP 415): try the next.
                 error = e
                 continue
             return dict(changed=not _objects_match(existing, patched),

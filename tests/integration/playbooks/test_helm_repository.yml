@@ -80,7 +80,10 @@
       register: r_bad_bin
       ignore_errors: true
 
-    - name: Assert bad binary path fails
+    # a binary_path that resolves to nothing counts as "helm missing": the override
+    # delegates to genuine (no marker), which fails on the same missing executable
+    - name: Assert bad binary path fails via the genuine module
       assert:
         that:
           - r_bad_bin.failed
+          - "'__produced_by_fast_plugin' not in r_bad_bin"
