@@ -252,3 +252,47 @@ class TestAtomicWrite:
         err = utils.atomic_write(dest, b'data')
         assert err is not None
         assert 'does not exist' in err
+
+
+# ---------------------------------------------------------------------------
+# atomic_copy
+# ---------------------------------------------------------------------------
+
+class TestAtomicCopy:
+    def test_copies_file_streamed(self, tmp_path):
+        src = tmp_path / 'src.bin'
+        src.write_bytes(b'x' * 1024 * 1024)
+        dest = str(tmp_path / 'dest.bin')
+        err = utils.atomic_copy(str(src), dest)
+        assert err is None
+        assert open(dest, 'rb').read() == src.read_bytes()
+
+    def test_overwrites_existing_file(self, tmp_path):
+        src = tmp_path / 'src.txt'
+        src.write_bytes(b'new content')
+        dest = tmp_path / 'dest.txt'
+        dest.write_bytes(b'old content')
+        err = utils.atomic_copy(str(src), str(dest))
+        assert err is None
+        assert dest.read_bytes() == b'new content'
+
+    def test_sets_explicit_mode(self, tmp_path):
+        src = tmp_path / 'src.txt'
+        src.write_bytes(b'data')
+        dest = str(tmp_path / 'dest.txt')
+        err = utils.atomic_copy(str(src), dest, mode='0600')
+        assert err is None
+        assert stat.S_IMODE(os.stat(dest).st_mode) == 0o600
+
+    def test_missing_source_returns_error(self, tmp_path):
+        dest = str(tmp_path / 'dest.txt')
+        err = utils.atomic_copy(str(tmp_path / 'missing'), dest)
+        assert err is not None
+        assert not os.path.exists(dest)
+
+    def test_missing_parent_directory_returns_error(self, tmp_path):
+        src = tmp_path / 'src.txt'
+        src.write_bytes(b'data')
+        err = utils.atomic_copy(str(src), str(tmp_path / 'nonexistent' / 'dest.txt'))
+        assert err is not None
+        assert 'does not exist' in err

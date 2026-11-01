@@ -1,3 +1,4 @@
+v0.6.1 - Stream the fast copy src path through shutil.copyfile (atomic_copy) so multi-GB files no longer load into RAM
 v0.6.0 - Drop kubectl: k8s, k8s_info, find_next_helm_release_number use the kubernetes client; helm_* delegate w/o helm
 v0.5.1 - Patch has_plugin in builtin redirect so module-only ansible.builtin.* FQCNs (tempfile, stat, …) go fast
 v0.5.0 - Drop the py3.12 / ansible-core 2.19.3 / hashivault 5.4.0 pair; remove pre-2.19 `_task`/`_result` fallback

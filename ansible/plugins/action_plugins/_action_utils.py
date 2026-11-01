@@ -203,8 +203,8 @@ def _parse_mode(mode):
     return int(mode, 8)
 
 
-def atomic_write(dest, b_content, mode=None):
-    """Write b_content to dest atomically via a same-directory temp file.
+def _atomic_produce(dest, mode, produce):
+    """Fill a same-directory temp file via produce(tmp_path), then move it onto dest.
 
     Returns an error string on failure, or None on success.
     """
@@ -214,8 +214,8 @@ def atomic_write(dest, b_content, mode=None):
 
     fd, tmp_path = tempfile.mkstemp(dir=dest_dir)
     try:
-        with os.fdopen(fd, 'wb') as f:
-            f.write(b_content)
+        os.close(fd)
+        produce(tmp_path)
 
         if mode is not None:
             os.chmod(tmp_path, _parse_mode(mode))
@@ -238,3 +238,27 @@ def atomic_write(dest, b_content, mode=None):
         return 'failed to write file: %s' % to_native(e)
 
     return None
+
+
+def atomic_write(dest, b_content, mode=None):
+    """Write b_content to dest atomically via a same-directory temp file.
+
+    Returns an error string on failure, or None on success.
+    """
+    def _write(tmp_path):
+        with open(tmp_path, 'wb') as f:
+            f.write(b_content)
+
+    return _atomic_produce(dest, mode, _write)
+
+
+def atomic_copy(src, dest, mode=None):
+    """Copy src to dest atomically via a same-directory temp file.
+
+    shutil.copyfile uses copy_file_range/sendfile, so peak memory stays flat
+    whatever the file size. Returns an error string on failure, None on success.
+    """
+    def _copy(tmp_path):
+        shutil.copyfile(src, tmp_path)
+
+    return _atomic_produce(dest, mode, _copy)

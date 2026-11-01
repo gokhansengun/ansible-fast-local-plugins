@@ -9,16 +9,17 @@ from ansible.module_utils.common.text.converters import to_bytes, to_text
 from ansible.module_utils.parsing.convert_bool import boolean
 from ansible.plugins.action import ActionBase
 from ansible.utils.display import Display
+from ansible.utils.hashing import checksum
 
 # Make sibling utilities importable without requiring action_plugins on sys.path.
 _plugin_dir = os.path.dirname(os.path.abspath(__file__))
 if _plugin_dir not in sys.path:
     sys.path.insert(0, _plugin_dir)
-from _action_utils import _is_local, _parse_mode, atomic_write, _load_builtin_action, mark_fast_result, strict_guard  # noqa: E402
+from _action_utils import _is_local, _parse_mode, atomic_copy, atomic_write, _load_builtin_action, mark_fast_result, strict_guard  # noqa: E402
 
 display = Display()
 
-FAST_COPY_VERSION = '1.2'
+FAST_COPY_VERSION = '1.3'
 
 # Args whose presence forces the standard plugin (features the fast path doesn't
 # reimplement: ownership, SELinux, backups, validation, remote-side source, ...).
@@ -26,6 +27,14 @@ _UNSUPPORTED_ARGS = (
     'attributes', 'backup', 'group', 'owner', 'remote_src',
     'selevel', 'serole', 'setype', 'seuser', 'unsafe_writes', 'validate',
 )
+
+
+def _file_sha1(path):
+    """Streamed sha1 of a file; None when it cannot be read."""
+    try:
+        return checksum(path)
+    except (AnsibleError, OSError):
+        return None
 
 
 def _tree_has_symlink(root):
@@ -153,22 +162,17 @@ class ActionModule(ActionBase):
 
         if resolved_src is not None:
             display.debug('fast_copy: local + src path, using in-process copy')
-            try:
-                with open(resolved_src, 'rb') as f:
-                    b_content = f.read()
-            except OSError as e:
-                return dict(failed=True,
-                            msg='could not read source %s: %s' % (resolved_src, to_text(e)))
             # Copying a file onto a directory dest places it inside, by basename
             # (matches stock copy).
             if dest.endswith(os.sep) or os.path.isdir(dest):
                 dest = os.path.join(dest, os.path.basename(resolved_src))
-        else:
-            display.debug('fast_copy: local + content path, using in-process write')
-            content = args.get('content', '')
-            if content is None:
-                content = ''
-            b_content = to_bytes(to_text(content), errors='surrogate_or_strict')
+            return self._copy_file(resolved_src, dest, mode, force)
+
+        display.debug('fast_copy: local + content path, using in-process write')
+        content = args.get('content', '')
+        if content is None:
+            content = ''
+        b_content = to_bytes(to_text(content), errors='surrogate_or_strict')
 
         new_checksum = hashlib.sha1(b_content, usedforsecurity=False).hexdigest()
 
@@ -178,27 +182,51 @@ class ActionModule(ActionBase):
             if not force:
                 return dict(changed=False, dest=dest,
                             checksum=new_checksum, msg='file exists and force=False')
-            try:
-                with open(dest, 'rb') as f:
-                    if hashlib.sha1(f.read(), usedforsecurity=False).hexdigest() == new_checksum:
-                        changed = False
-            except OSError:
-                pass
+            if _file_sha1(dest) == new_checksum:
+                changed = False
 
         if changed:
             err = atomic_write(dest, b_content, mode)
             if err:
                 return dict(failed=True, msg=err)
 
-        result = dict(
+        return dict(
             changed=changed,
             dest=dest,
             checksum=new_checksum,
             size=len(b_content),
         )
-        if resolved_src is not None:
-            result['src'] = resolved_src
-        return result
+
+    def _copy_file(self, src_file, dest, mode, force):
+        """Copy a single local file to dest, streamed, with checksum idempotency.
+
+        Reading the file into memory first costs RSS equal to its size, which
+        OOM-kills the controller on multi-GB database dumps.
+        """
+        new_checksum = _file_sha1(src_file)
+        if new_checksum is None:
+            return dict(failed=True, msg='could not read source %s' % src_file)
+
+        changed = True
+        if os.path.exists(dest):
+            if not force:
+                return dict(changed=False, dest=dest,
+                            checksum=new_checksum, msg='file exists and force=False')
+            if _file_sha1(dest) == new_checksum:
+                changed = False
+
+        if changed:
+            err = atomic_copy(src_file, dest, mode)
+            if err:
+                return dict(failed=True, msg=err)
+
+        return dict(
+            changed=changed,
+            dest=dest,
+            checksum=new_checksum,
+            size=os.path.getsize(src_file),
+            src=src_file,
+        )
 
     @staticmethod
     def _dir_unsupported(args, src_dir):
@@ -231,23 +259,17 @@ class ActionModule(ActionBase):
         return changed
 
     def _copy_one_file(self, src_file, dest_file, mode, force):
-        """Copy a single file with checksum idempotency. Returns (changed, err)."""
-        try:
-            with open(src_file, 'rb') as f:
-                b = f.read()
-        except OSError as e:
-            return False, 'could not read source %s: %s' % (src_file, to_text(e))
-        new_checksum = hashlib.sha1(b, usedforsecurity=False).hexdigest()
+        """Copy a single file, streamed, with checksum idempotency.
+        Returns (changed, err)."""
+        new_checksum = _file_sha1(src_file)
+        if new_checksum is None:
+            return False, 'could not read source %s' % src_file
         if os.path.exists(dest_file):
             if not force:
                 return False, None
-            try:
-                with open(dest_file, 'rb') as f:
-                    if hashlib.sha1(f.read(), usedforsecurity=False).hexdigest() == new_checksum:
-                        return False, None
-            except OSError:
-                pass
-        err = atomic_write(dest_file, b, mode)
+            if _file_sha1(dest_file) == new_checksum:
+                return False, None
+        err = atomic_copy(src_file, dest_file, mode)
         return (False, err) if err else (True, None)
 
     def _copy_dir(self, args, src_dir, dest, mode, force):
