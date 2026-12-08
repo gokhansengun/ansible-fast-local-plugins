@@ -57,13 +57,6 @@ class TestKillSwitchModuleFallback:
         m.assert_called_once()
         assert FAST_PLUGIN_MARKER not in result
 
-    def test_uri(self, disabled):
-        action = make_action('uri', {'url': 'http://h/'})
-        with patch.object(action, '_execute_module', return_value={'status': 200}) as m:
-            result = action.run(task_vars={})
-        m.assert_called_once()
-        assert FAST_PLUGIN_MARKER not in result
-
     def test_get_url(self, disabled, tmp_path):
         action = make_action('get_url', {'url': 'http://h/f', 'dest': str(tmp_path / 'd')})
         with patch.object(action, '_execute_module', return_value={'changed': True}) as m:
@@ -77,6 +70,13 @@ class TestKillSwitchModuleFallback:
 # ---------------------------------------------------------------------------
 
 class TestKillSwitchActionFallback:
+    def test_uri(self, disabled):
+        action = make_action('uri', {'url': 'http://h/'})
+        with mock_builtin_run('uri', {'status': 200}) as mock_run:
+            result = action.run(task_vars={})
+        mock_run.assert_called_once()
+        assert FAST_PLUGIN_MARKER not in result
+
     def test_copy(self, disabled, tmp_path):
         action = make_action('copy', {'content': 'x', 'dest': str(tmp_path / 'o')})
         with mock_builtin_run('copy', {'changed': True}) as mock_run:

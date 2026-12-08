@@ -141,7 +141,7 @@ suppresses strict mode rather than making every task fail.
 | `copy` | atomic write via `shutil.move` (inline `content`, a local-file `src`, or a recursive local-directory `src`) | non-local, `remote_src`, symlink in source tree, `become`, `mode: preserve`, `directory_mode: preserve`, unsupported args |
 | `template` | Jinja2 rendering via `ansible.template.Templar` | non-local, `become`, unsupported args |
 | `lineinfile` | in-process regexp/line edit + atomic write | non-local, `become`, check-mode, file-attr args (`mode`/`owner`/…), `validate` |
-| `uri` | HTTP request via `ansible.module_utils.urls.open_url` | non-local, `become`, async, check-mode, `dest`/`src`, `form-multipart`, unsupported args |
+| `uri` | HTTP request via `ansible.module_utils.urls.open_url`; `form-multipart` via stock's `prepare_multipart` | non-local, `become`, async, check-mode, `dest`/`src`/`remote_src`, unsupported args (to the stock uri action) |
 | `slurp` | `base64`-encode a file read in-process | non-local, `become` |
 | `fetch` | read source + atomic local write (no slurp/stat fork) | non-local, `become`, check-mode |
 | `get_url` | download via `open_url` + checksum-based atomic write | non-local, `become`, async, check-mode, dir `dest`, checksum-URL, file-attr args |

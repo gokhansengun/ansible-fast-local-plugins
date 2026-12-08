@@ -4,11 +4,14 @@ import json
 import os
 import sys
 import time
+from collections.abc import Mapping, MutableMapping
+from copy import deepcopy
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urljoin
 
+from ansible.errors import AnsibleActionFail
 from ansible.module_utils.common.text.converters import to_native, to_text
-from ansible.module_utils.urls import open_url
+from ansible.module_utils.urls import open_url, prepare_multipart
 from ansible.plugins.action import ActionBase
 from ansible.utils.display import Display
 
@@ -16,11 +19,11 @@ from ansible.utils.display import Display
 _plugin_dir = os.path.dirname(os.path.abspath(__file__))
 if _plugin_dir not in sys.path:
     sys.path.insert(0, _plugin_dir)
-from _action_utils import _is_local, mark_fast_result, normalize_arg_aliases, strict_guard  # noqa: E402
+from _action_utils import _is_local, _load_builtin_action, mark_fast_result, normalize_arg_aliases, strict_guard  # noqa: E402
 
 display = Display()
 
-FAST_URI_VERSION = '1.0'
+FAST_URI_VERSION = '1.1'
 
 JSON_CANDIDATES = {'json', 'javascript'}
 
@@ -70,26 +73,53 @@ class ActionModule(ActionBase):
             )
         )
 
-        # Fall back for: non-local, become, async, check-mode, the
-        # form-multipart body format (needs the module's multipart builder), or
-        # any argument the fast path does not handle (dest/src/client_cert/...).
+        # Fall back for: non-local, become, async, check-mode, or any argument
+        # the fast path does not handle (dest/src/remote_src/client_cert/...).
+        # The fallback is stock's uri *action* plugin, not the bare module: it is
+        # what transfers controller-side files (src, form-multipart filename) to
+        # the target before running the module.
         unsupported = set(args) - _SUPPORTED_ARGS
         if (not _is_local(conn) or self._play_context.become
                 or self._task.async_val or self._play_context.check_mode
-                or args.get('body_format') == 'form-multipart'
                 or unsupported):
             extra_reasons = []
             if unsupported:
-                display.debug('fast_uri: unsupported args %r, delegating to module' % sorted(unsupported))
+                display.debug('fast_uri: unsupported args %r, delegating to stock' % sorted(unsupported))
                 extra_reasons.append('unsupported arguments: %s' % ', '.join(sorted(unsupported)))
             else:
-                display.debug('fast_uri: delegating to standard uri module')
-            if args.get('body_format') == 'form-multipart':
-                extra_reasons.append('form-multipart body')
+                display.debug('fast_uri: delegating to stock uri action')
             strict_guard(conn, self._play_context, self._task, extra_reasons=extra_reasons)
-            return self._execute_module(task_vars=task_vars, wrap_async=self._task.async_val)
+            _Standard = _load_builtin_action('uri').ActionModule
+            return _Standard(
+                self._task, self._connection, self._play_context,
+                self._loader, self._templar, self._shared_loader_obj,
+            ).run(task_vars=task_vars)
+
+        if str(args.get('body_format', 'raw')).lower() == 'form-multipart':
+            args = dict(args, body=self._resolve_multipart_files(args.get('body')))
 
         return mark_fast_result(self._run_local(args, result))
+
+    def _resolve_multipart_files(self, body):
+        """Mirror stock's uri action for form-multipart: a part given by
+        ``filename`` (and no ``content``) names a controller file, looked up in
+        the role/play ``files/`` search path. Stock copies it to the target's tmp
+        dir; on a local connection the controller file *is* the target file, so
+        the resolved path is used as-is (the part's filename is its basename
+        either way)."""
+        if not isinstance(body, Mapping):
+            raise AnsibleActionFail(
+                'body must be mapping, cannot be type %s' % body.__class__.__name__
+            )
+        new_body = deepcopy(body)
+        for value in new_body.values():
+            if not isinstance(value, MutableMapping):
+                continue
+            filename = value.get('filename')
+            if not filename or value.get('content'):
+                continue
+            value['filename'] = self._find_needle('files', filename)
+        return new_body
 
     def _run_local(self, args, result):
         display.debug('fast_uri: local connection, using in-process open_url')
@@ -109,7 +139,13 @@ class ActionModule(ActionBase):
         body_format = str(args.get('body_format', 'raw')).lower()
 
         headers = dict(args.get('headers') or {})
-        data = self._encode_body(args.get('body'), body_format, headers)
+        try:
+            data = self._encode_body(args.get('body'), body_format, headers)
+        except (TypeError, ValueError) as e:
+            if body_format != 'form-multipart':
+                raise
+            # stock's module reports a malformed multipart body this way
+            return dict(failed=True, msg='failed to parse body as form-multipart: %s' % to_native(e))
 
         # Stock uri declares status_code as type=list, elements=int, so
         # AnsibleModule's check_type_list splits a comma-separated string
@@ -225,6 +261,14 @@ class ActionModule(ActionBase):
             if isinstance(body, (list, tuple)):
                 return urlencode(list(body)).encode('utf-8')
             return to_native(body).encode('utf-8')
+        if body_format == 'form-multipart':
+            # Same builder as the stock module; it owns the boundary, so its
+            # Content-Type always wins (stock documents it as not overridable).
+            content_type, data = prepare_multipart(body)
+            for key in [k for k in headers if k.lower() == 'content-type']:
+                del headers[key]
+            headers['Content-Type'] = content_type
+            return data
         # raw
         if isinstance(body, bytes):
             return body

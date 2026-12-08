@@ -13,7 +13,7 @@ sys.path.insert(0, os.path.abspath(
     os.path.join(os.path.dirname(__file__), '../../ansible/plugins/action_plugins')
 ))
 
-from tests.conftest import FAST_PLUGIN_MARKER, make_action
+from tests.conftest import FAST_PLUGIN_MARKER, make_action, mock_builtin_run
 
 
 class _FakeHeaders:
@@ -245,42 +245,147 @@ class TestUriFastPath:
 class TestUriFallback:
     def test_delegates_for_non_local_connection(self):
         action = make_action('uri', {'url': 'http://test/'}, local=False)
-        with patch.object(action, '_execute_module', return_value={'status': 200}) as mock_exec:
+        with mock_builtin_run('uri', {'status': 200}) as mock_run:
             result = action.run(task_vars={})
-        mock_exec.assert_called_once()
+        mock_run.assert_called_once()
         assert result == {'status': 200}
         assert FAST_PLUGIN_MARKER not in result
 
     def test_delegates_when_become_is_set(self):
         action = make_action('uri', {'url': 'http://test/'}, become=True)
-        with patch.object(action, '_execute_module', return_value={'status': 200}) as mock_exec:
+        with mock_builtin_run('uri', {'status': 200}) as mock_run:
             action.run(task_vars={})
-        mock_exec.assert_called_once()
+        mock_run.assert_called_once()
 
     def test_delegates_in_check_mode(self):
         action = make_action('uri', {'url': 'http://test/'}, check_mode=True)
-        with patch.object(action, '_execute_module', return_value={'status': 200}) as mock_exec:
+        with mock_builtin_run('uri', {'status': 200}) as mock_run:
             action.run(task_vars={})
-        mock_exec.assert_called_once()
+        mock_run.assert_called_once()
 
     def test_delegates_for_unsupported_args(self):
         """dest (file download) is unsupported in-process; must reach the module."""
         action = make_action('uri', {'url': 'http://test/', 'dest': '/tmp/out'})
-        with patch.object(action, '_execute_module', return_value={'status': 200}) as mock_exec:
+        with mock_builtin_run('uri', {'status': 200}) as mock_run:
             action.run(task_vars={})
-        mock_exec.assert_called_once()
+        mock_run.assert_called_once()
 
     def test_delegates_when_alias_and_canonical_conflict(self):
         """Both user and url_username set: let the module's precedence rules decide."""
         action = make_action('uri', {'url': 'http://test/', 'user': 'a',
                                      'url_username': 'b'})
-        with patch.object(action, '_execute_module', return_value={'status': 200}) as mock_exec:
+        with mock_builtin_run('uri', {'status': 200}) as mock_run:
             action.run(task_vars={})
-        mock_exec.assert_called_once()
+        mock_run.assert_called_once()
 
-    def test_delegates_for_form_multipart(self):
+    def test_delegates_for_remote_src(self):
+        """remote_src is stock's 'everything is on the target' switch; not fast-pathed."""
         action = make_action('uri', {'url': 'http://test/', 'body_format': 'form-multipart',
-                                     'body': {'f': 'x'}})
-        with patch.object(action, '_execute_module', return_value={'status': 200}) as mock_exec:
+                                     'body': {'f': {'filename': '/x'}}, 'remote_src': True})
+        with mock_builtin_run('uri', {'status': 200}) as mock_run:
             action.run(task_vars={})
-        mock_exec.assert_called_once()
+        mock_run.assert_called_once()
+
+    def test_non_local_form_multipart_goes_through_stock_action(self):
+        """The stock *action* (not the bare module) is what ships a controller-side
+        multipart file to the target, so a non-local multipart task must reach it."""
+        action = make_action('uri', {'url': 'http://test/', 'body_format': 'form-multipart',
+                                     'body': {'f': {'filename': 'payload.ndjson'}}}, local=False)
+        with mock_builtin_run('uri', {'status': 200}) as mock_run, \
+                patch.object(action, '_execute_module') as mock_exec:
+            action.run(task_vars={})
+        mock_run.assert_called_once()
+        mock_exec.assert_not_called()
+
+
+def _multipart_parts(call_kwargs):
+    """Parse the body open_url received back into {field: (filename, content_type, bytes)}."""
+    import email.parser
+    import email.policy
+    ct = {k.lower(): v for k, v in call_kwargs['headers'].items()}['content-type']
+    raw = b'Content-Type: ' + ct.encode() + b'\r\n\r\n' + call_kwargs['data']
+    msg = email.parser.BytesParser(policy=email.policy.HTTP).parsebytes(raw)
+    assert msg.get_content_type() == 'multipart/form-data'
+    return {
+        part.get_param('name', header='content-disposition'): (
+            part.get_param('filename', header='content-disposition'),
+            part.get_content_type(),
+            part.get_payload(decode=True),
+        )
+        for part in msg.iter_parts()
+    }
+
+
+class TestUriFormMultipart:
+    def _run(self, args, find_needle=None):
+        action, mod = _make(dict({'url': 'http://test/', 'method': 'POST',
+                                  'body_format': 'form-multipart'}, **args))
+        if find_needle:
+            action._find_needle = find_needle
+        resp = _FakeResp(headers={'Content-Type': 'application/json'}, body=b'{"ok": true}')
+        m = MagicMock(return_value=resp)
+        with patch.object(mod, 'open_url', m):
+            result = action.run(task_vars={})
+        return result, m
+
+    def test_file_part_resolved_on_controller_and_stays_fast(self, tmp_path):
+        payload = tmp_path / 'dash.ndjson'
+        payload.write_bytes(b'{"id": "a"}\n{"id": "b"}\n')
+        looked_up = []
+
+        def _find(dirname, needle):
+            looked_up.append((dirname, needle))
+            return str(payload)
+
+        result, m = self._run({'body': {'file': {'filename': 'saved/dash.ndjson',
+                                                 'mime_type': 'application/x-ndjson'}}},
+                              find_needle=_find)
+        assert not result.get('failed'), result
+        assert result[FAST_PLUGIN_MARKER] is True
+        assert looked_up == [('files', 'saved/dash.ndjson')]
+        parts = _multipart_parts(m.call_args.kwargs)
+        assert parts['file'] == ('dash.ndjson', 'application/x-ndjson', payload.read_bytes())
+
+    def test_content_and_text_fields_need_no_file_lookup(self):
+        def _find(dirname, needle):
+            raise AssertionError('content parts must not be looked up')
+
+        result, m = self._run({'body': {
+            'doc': {'content': 'inline text', 'filename': 'named.txt', 'mime_type': 'text/plain'},
+            'note': 'plain field',
+        }}, find_needle=_find)
+        assert result[FAST_PLUGIN_MARKER] is True
+        parts = _multipart_parts(m.call_args.kwargs)
+        assert parts['doc'] == ('named.txt', 'text/plain', b'inline text')
+        assert parts['note'] == (None, 'text/plain', b'plain field')
+
+    def test_content_type_with_boundary_overrides_user_header(self):
+        result, m = self._run({'body': {'note': 'x'},
+                               'headers': {'content-type': 'text/plain', 'kbn-xsrf': 'true'}})
+        headers = m.call_args.kwargs['headers']
+        cts = [v for k, v in headers.items() if k.lower() == 'content-type']
+        assert len(cts) == 1 and cts[0].startswith('multipart/form-data; boundary=')
+        assert headers['kbn-xsrf'] == 'true'
+
+    def test_task_args_are_not_mutated(self, tmp_path):
+        payload = tmp_path / 'p.bin'
+        payload.write_bytes(b'x')
+        body = {'file': {'filename': 'p.bin'}}
+        action, mod = _make({'url': 'http://test/', 'method': 'POST',
+                             'body_format': 'form-multipart', 'body': body})
+        action._find_needle = lambda dirname, needle: str(payload)
+        with patch.object(mod, 'open_url', MagicMock(return_value=_FakeResp())):
+            action.run(task_vars={})
+        assert body == {'file': {'filename': 'p.bin'}}
+
+    def test_non_mapping_body_fails_like_stock(self):
+        from ansible.errors import AnsibleActionFail
+        with pytest.raises(AnsibleActionFail, match='body must be mapping, cannot be type str'):
+            self._run({'body': 'not-a-mapping'})
+
+    def test_part_without_filename_or_content_fails_like_stock(self):
+        result, m = self._run({'body': {'file': {'mime_type': 'text/plain'}}})
+        assert result['failed'] is True
+        assert result['msg'].startswith('failed to parse body as form-multipart:')
+        assert FAST_PLUGIN_MARKER not in result
+        m.assert_not_called()

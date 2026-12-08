@@ -106,6 +106,18 @@ def test_uri():
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize('mode', ['fast', 'stock'])
+def test_uri_form_multipart(mode):
+    """The same multipart upload must round-trip fast and under AFLP_DISABLE (stock)."""
+    stock = mode == 'stock'
+    _assert_playbook(_run(
+        os.path.join(PLAYBOOK_DIR, 'test_uri_multipart.yml'),
+        extra_vars={'expect_fast': str(not stock).lower()},
+        env={'AFLP_DISABLE': '1'} if stock else None,
+    ))
+
+
+@pytest.mark.integration
 def test_slurp():
     _assert_playbook(_run(os.path.join(PLAYBOOK_DIR, 'test_slurp.yml')))
 
