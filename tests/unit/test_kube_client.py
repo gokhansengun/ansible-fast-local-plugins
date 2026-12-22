@@ -290,6 +290,29 @@ class TestClientFor:
         kube.client_for(insecure=True)
         assert captured['api'].configuration.verify_ssl is False
 
+    @pytest.mark.parametrize('insecure, kubeconfig_verifies, warned', [
+        (True, True, False),    # validate_certs=false
+        (False, False, False),  # insecure-skip-tls-verify in the kubeconfig
+        (False, True, True),    # verification on: the warning stays enabled
+    ])
+    def test_insecure_request_warning_silenced_only_when_unverified(
+            self, monkeypatch, insecure, kubeconfig_verifies, warned):
+        import warnings
+
+        import kubernetes
+        import urllib3
+
+        def load(client_configuration, **kw):
+            client_configuration.verify_ssl = kubeconfig_verifies
+        monkeypatch.setattr(kube, '_default_kubeconfig_present', lambda: True)
+        monkeypatch.setattr(kubernetes.config, 'load_kube_config', load)
+        monkeypatch.setattr(kubernetes.dynamic, 'DynamicClient', lambda api: api)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter('always')
+            kube.client_for(insecure=insecure)
+            warnings.warn('unverified', urllib3.exceptions.InsecureRequestWarning)
+        assert bool(caught) is warned
+
     def test_config_failure_is_a_kube_error(self, monkeypatch):
         import kubernetes
         from kubernetes.config.config_exception import ConfigException

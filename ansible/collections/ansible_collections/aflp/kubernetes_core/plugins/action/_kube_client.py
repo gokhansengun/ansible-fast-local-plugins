@@ -74,6 +74,11 @@ def client_for(kubeconfig=None, context=None, insecure=False):
         raise KubeError('failed to load kubernetes configuration: %s' % e)
     if insecure:
         configuration.verify_ssl = False
+    if not configuration.verify_ssl:
+        # In-process, urllib3's warning would reach the worker's stderr and Ansible would
+        # report it; the genuine module runs in its own process, where it stays hidden.
+        import urllib3
+        urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
     return dynamic.DynamicClient(client.ApiClient(configuration=configuration))
 
 
